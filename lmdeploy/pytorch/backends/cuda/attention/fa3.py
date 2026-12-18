@@ -528,6 +528,20 @@ class FA3Impl(TritonAttentionImpl):
         Returns:
             Attention output tensor.
         """
+        if getattr(self, 'canonical_d256_phase', False):
+            if (attn_metadata.quant_policy != QuantPolicy.NONE or query.dtype != torch.bfloat16
+                    or k_cache.dtype != query.dtype or v_cache.dtype != query.dtype
+                    or self.block_anchor_window is not None or self._normalize_sliding_window(self.sliding_window) != (-1, -1)):
+                raise NotImplementedError('D256 phase alignment requires BF16 full-context KV')
+            # The native standard-decode path uses a different split-K Triton algorithm.
+            # Align the per-row reduction to FA3 prefill; do not reuse scheduler metadata
+            # computed for an independently selected (potentially multi-split) policy.
+            output = self.flash_attn_with_kvcache_v3(
+                query.unflatten(0, (-1, max_q_seqlen)), k_cache, v_cache,
+                cache_seqlens=attn_metadata.kv_seqlens.to(torch.int32), page_table=attn_metadata.block_offsets,
+                max_seqlen_q=max_q_seqlen, softmax_scale=self.scale, causal=True,
+                num_splits=1, pack_gqa=False)
+            return output.reshape_as(query)
         if self.block_anchor_window is not None:
             # KV contains history followed by Q draft rows. FA3 skips a
             # per-sequence number of tokens (not pages); causal alignment
@@ -630,6 +644,7 @@ class FA3Impl(TritonAttentionImpl):
             causal=self.causal,
             window_size=sliding_window,
             softcap=self.logit_softcapping,
+            **({'num_splits': 1, 'pack_gqa': False} if getattr(self, 'canonical_d256_phase', False) else {}),
         )
 
         # Inverse-rotate output back to original domain

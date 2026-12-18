@@ -1368,3 +1368,20 @@ def test_chunk_chain_budget_survives_load_changes(start_busy, budget_enabled):
     assert rows == [replacement]
     assert payload['inputs'].max_q_seqlen == (block if budget_enabled and not start_busy else 2 * block)
     scheduler.shutdown()
+
+
+def test_input_logprob_scoring_and_generation_keep_distinct_worker_batch_abis():
+    from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
+    scheduler = Scheduler(
+        scheduler_config=SchedulerConfig(max_batches=4, max_session_len=128, max_request_output_len=64),
+        cache_config=CacheConfig(max_batches=4, block_size=16, num_cpu_blocks=0, num_gpu_blocks=32),
+        seq_meta=SequenceMeta(16, strategy=ARSequenceStrategy()),
+    )
+    score0 = scheduler.add_session(0).add_sequence([1] * 17)
+    gen = scheduler.add_session(1).add_sequence([2] * 17)
+    score1 = scheduler.add_session(2).add_sequence([3] * 17)
+    for seq in (score0, score1):
+        seq.sampling_param.logprob_start_len = 0
+        seq.sampling_param.num_logprobs = 0
+    assert scheduler.schedule(is_prefill=True).running == [score0, score1]
+    assert scheduler.schedule(is_prefill=True).running == [gen]

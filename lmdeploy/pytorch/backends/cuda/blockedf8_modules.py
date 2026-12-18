@@ -75,6 +75,38 @@ class CudaLinearBlockedF8Impl(LinearBlockedF8Impl):
         return out
 
 
+class CanonicalLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
+    """Native training FP8 arithmetic without requantizing checkpoint weights."""
+
+    def _gemm(self, x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor):
+        from lmdeploy.pytorch.kernels.cuda.fp8_alignment import fp8_linear
+        return fp8_linear(x, weight, scale)
+
+
+    def forward(self, x, weight, scale, bias=None, all_reduce=False, group=None, rank=0, scatter_size=None):
+        if not all_reduce:
+            return super().forward(x, weight, scale, bias, False, group, rank, scatter_size)
+        import torch.distributed as torch_dist
+        from lmdeploy.pytorch.kernels.cuda.fp8_alignment import fp8_linear_accumulate
+        if bias is not None:
+            raise NotImplementedError('Canonical FP8 TP currently requires bias-free projections')
+        shape = x.shape
+        x = x.flatten(0, -2)
+        group = torch_dist.group.WORLD if group is None else group
+        local_rank = torch_dist.get_rank(group)
+        acc = x.new_zeros((x.size(0), weight.size(0)), dtype=torch.float32)
+        for owner in range(torch_dist.get_world_size(group)):
+            if local_rank == owner:
+                acc = fp8_linear_accumulate(x, weight, scale, acc)
+            torch_dist.broadcast(acc, src=torch_dist.get_global_rank(group, owner), group=group)
+        out = acc.to(x.dtype).unflatten(0, shape[:-1])
+        if scatter_size is not None:
+            if out.ndim != 2:
+                raise ValueError('DP/TP row scatter requires a flat token matrix')
+            out = out.narrow(0, sum(scatter_size[:rank]), scatter_size[rank]).contiguous()
+        return out
+
+
 class TritonLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
     """Portable Triton blocked-FP8 linear implementation."""
 

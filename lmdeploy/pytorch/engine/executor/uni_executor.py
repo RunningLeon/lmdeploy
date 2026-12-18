@@ -87,6 +87,10 @@ class UniExecutor(ExecutorBase):
         """Build cache engine."""
         self.model_agent.build_cache_engine()
 
+    def update_params(self, request):
+        """Receive flattened CUDA-IPC buckets, including empty finalization."""
+        return self.model_agent.update_params(request)
+
     def get_checkpoint_engine_status(self):
         """Get checkpoint-engine readiness."""
         return [self.model_agent.get_checkpoint_engine_status()]

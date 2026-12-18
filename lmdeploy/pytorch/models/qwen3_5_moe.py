@@ -36,11 +36,17 @@ class Qwen3_5MoeTopKRouter(nn.Module):
         self.top_k = config.num_experts_per_tok
         self.num_experts = config.num_experts
         self.hidden_dim = config.hidden_size
+        self.canonical_projection = getattr(config, 'canonical_router_projection', False)
         self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim, dtype=dtype, device=device))
 
     def forward(self, hidden_states):
         hidden_states = hidden_states.reshape(-1, self.hidden_dim)
-        router_logits = F.linear(hidden_states, self.weight)  # (seq_len, num_experts)
+        if self.canonical_projection:
+            from lmdeploy.pytorch.kernels.cuda.fixed_linear import fixed_linear
+
+            router_logits = fixed_linear(hidden_states.float(), self.weight.float())
+        else:
+            router_logits = F.linear(hidden_states, self.weight)  # (seq_len, num_experts)
         router_logits = torch.nn.functional.softmax(router_logits, dtype=torch.float, dim=-1)
         router_top_value, router_indices = torch.topk(router_logits, self.top_k, dim=-1)  # (seq_len, top_k)
         router_top_value /= router_top_value.sum(dim=-1, keepdim=True)
@@ -83,6 +89,27 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             prefix=add_prefix('experts', prefix),
         )
 
+        if getattr(config, 'canonical_expert_ep', False):
+            from functools import partial
+
+            from lmdeploy.pytorch.backends.cuda.moe.blocked_fp8 import (
+                CanonicalFusedMoEBlockedF8Impl, FusedDeepEpMoEBlockedF8Impl)
+            from lmdeploy.pytorch.backends.cuda.moe.default import CanonicalEPFusedMoEImpl, FusedMoEEPImpl
+            from lmdeploy.pytorch.kernels.cuda.clamped_swiglu import fused_clamped_swiglu
+
+            parallel = get_dist_manager().current_config()
+            if parallel.attn_tp != 1 or parallel.ep <= 1:
+                raise NotImplementedError('Qwen canonical expert EP requires attention TP1 and expert parallelism')
+            impl = self.experts.impl
+            if type(impl) is FusedMoEEPImpl:
+                self.experts.impl = CanonicalEPFusedMoEImpl(self.top_k, self.num_experts, impl.ep_group)
+            elif isinstance(impl, FusedDeepEpMoEBlockedF8Impl):
+                self.experts.impl = CanonicalFusedMoEBlockedF8Impl(self.top_k, self.num_experts, impl.ep_group)
+            else:
+                raise NotImplementedError(f'Unsupported Qwen canonical expert backend: {type(impl).__name__}')
+            # Qwen uses ordinary SwiGLU, not GLM's finite activation limit.
+            self.experts.act_func = partial(fused_clamped_swiglu, limit=float('inf'))
+
         self.moe_all_reduce = self.experts.build_moe_all_reduce()
 
         self.shared_expert = Qwen3_5MLP(
@@ -94,6 +121,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             all_reduce=False,
             prefix=add_prefix('shared_expert', prefix),
         )
+        self.canonical_shared_gate = getattr(config, 'canonical_shared_gate', False)
         self.shared_expert_gate = torch.nn.Linear(config.hidden_size, 1, bias=False, device=device, dtype=dtype)
 
         # get all reduce
@@ -119,7 +147,12 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
         )
 
         shared_states = self.shared_expert(hidden_states)
-        shared_states = self.shared_expert_gate(hidden_states).sigmoid() * shared_states
+        if self.canonical_shared_gate:
+            from lmdeploy.pytorch.kernels.cuda.fixed_linear import fixed_linear
+            gate_logits = fixed_linear(hidden_states, self.shared_expert_gate.weight)
+        else:
+            gate_logits = self.shared_expert_gate(hidden_states)
+        shared_states = gate_logits.sigmoid() * shared_states
 
         out_states += shared_states
         out_states = out_states.reshape(batch_size, sequence_length, -1)
@@ -219,7 +252,7 @@ class Qwen3_5MoeTextModel(Qwen3_5TextModel):
         # build rotary embedding
         self.rotary_emb = build_rotary_embedding_from_config(config, device=device)
 
-        self.gated_delta_meta_builder = GatedDeltaMetaBuilder()
+        self.gated_delta_meta_builder = GatedDeltaMetaBuilder(causal_kda=getattr(config, 'canonical_gdn_chunk', False))
 
 
 class Qwen3_5MoeModel(Qwen3_5Model):
@@ -273,6 +306,22 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):
         self.input_processor = Qwen3_5MoeInputProcessor(self.config, dtype)
 
         # build model
+        if getattr(config, 'canonical_gdn_chunk', False):
+            config.text_config.canonical_gdn_chunk = True
+        if getattr(config, 'canonical_expert_ep', False):
+            config.text_config.canonical_expert_ep = True
+        if getattr(config, 'canonical_conv_sm90', False):
+            config.text_config.canonical_conv_sm90 = True
+        if getattr(config, 'canonical_packed_conv', False):
+            config.text_config.canonical_packed_conv = True
+        if getattr(config, 'canonical_shared_gate', False):
+            config.text_config.canonical_shared_gate = True
+        if getattr(config, 'canonical_router_projection', False):
+            config.text_config.canonical_router_projection = True
+        if getattr(config, 'canonical_silu_norm', False):
+            config.text_config.canonical_silu_norm = True
+        if getattr(config, 'fp32_gated_norm', False):
+            config.text_config.fp32_gated_norm = True
         self.model = Qwen3_5MoeModel(config, dtype=dtype, device=device, prefix=add_prefix('model', prefix))
         # build lm_head
         self.lm_head = self.build_lm_head(config.text_config.hidden_size,
@@ -280,6 +329,40 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):
                                           bias=False,
                                           dtype=dtype,
                                           device=device)
+        if getattr(config, 'canonical_head', False):
+            from lmdeploy.pytorch.backends.default.canonical_linear import CanonicalLinearImpl
+
+            if self.lm_head.weight.dtype != torch.float32:
+                raise ValueError('Canonical LM head requires FP32 effective weights.')
+            self.lm_head.impl = CanonicalLinearImpl()
+        if getattr(config, 'canonical_d256_phase', False):
+            from lmdeploy.pytorch.backends.cuda.attention.fa3 import FA3Impl
+
+            for module in self.model.language_model.modules():
+                if isinstance(module, Qwen3_5Attention):
+                    impl = module.attn_fwd.impl
+                    if not isinstance(impl, FA3Impl) or impl.head_size != 256 or impl.num_kv_heads != 2:
+                        raise NotImplementedError('Qwen D256 phase alignment requires the qualified TP1 FA3 backend')
+                    impl.canonical_d256_phase = True
+        if getattr(config, 'canonical_full_attn_out', False):
+            from lmdeploy.pytorch.backends.default.canonical_linear import CanonicalLinearImpl
+            from lmdeploy.pytorch.nn.linear.default import BaseLinear
+
+            for module in self.model.language_model.modules():
+                if isinstance(module, Qwen3_5Attention):
+                    if not isinstance(module.o_proj, BaseLinear) or get_dist_manager().current_config().attn_tp != 1:
+                        raise NotImplementedError('Qwen fixed full-attention output requires unquantized TP1 projection')
+                    module.o_proj.impl = CanonicalLinearImpl(has_bias=module.o_proj.bias is not None)
+        if getattr(config, 'canonical_gdn_out_proj', False):
+            from lmdeploy.pytorch.backends.default.canonical_linear import CanonicalLinearImpl
+
+            for module in self.model.language_model.modules():
+                if isinstance(module, Qwen3_5GatedDeltaNet):
+                    module.out_proj.impl = CanonicalLinearImpl()
+        if getattr(config, 'canonical_offset_norm', False):
+            for module in self.model.language_model.modules():
+                if isinstance(module, RMSNorm) and module.offset_weight:
+                    module.canonical_offset_norm = True
         # for router replay
         bm_ctx = get_build_model_context()
         self.routed_experts_shape = (config.text_config.num_hidden_layers, config.text_config.num_experts_per_tok)
@@ -315,12 +398,21 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):
     def _load_weight_fused_experts(self, name: str, loaded_weight: torch.Tensor, params_dict: dict[str, nn.Parameter]):
         """Load weight of fused expert weights."""
         num_experts = self.config.text_config.num_experts
+        is_scale = name.endswith('_scale_inv')
+        # Qwen single-key expert banks carry their own leading expert axis. Scale
+        # rows follow [gate blocks, up blocks], never cast scales into payload.
+        name = name.removesuffix('_scale_inv')
+        suffix = 'weight_scale_inv' if is_scale else 'weight'
+        if loaded_weight.ndim != 3 or loaded_weight.size(0) != num_experts:
+            raise ValueError(f'Invalid fused Qwen expert geometry for {name}: {loaded_weight.shape}')
+        if is_scale and loaded_weight.dtype != torch.float32:
+            raise ValueError(f'Expected FP32 inverse scales for {name}')
         fused_gateup_name = 'gate_up_proj'
         fused_down_name = 'down_proj'
         if fused_gateup_name in name:
 
             for expert_id in range(num_experts):
-                param_name = name.replace(f'experts.{fused_gateup_name}', 'experts.gate_up.weight')
+                param_name = name.replace(f'experts.{fused_gateup_name}', f'experts.gate_up.{suffix}')
                 param = params_dict[param_name]
                 weight = loaded_weight[expert_id]
                 w1, w3 = weight.chunk(2, 0)
@@ -330,7 +422,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):
         elif fused_down_name in name:
 
             for expert_id in range(num_experts):
-                param_name = name.replace(f'experts.{fused_down_name}', 'experts.down.weight')
+                param_name = name.replace(f'experts.{fused_down_name}', f'experts.down.{suffix}')
                 param = params_dict[param_name]
                 w2 = loaded_weight[expert_id]
                 load_weight(param, w2, expert_id=expert_id, shard_id='down')

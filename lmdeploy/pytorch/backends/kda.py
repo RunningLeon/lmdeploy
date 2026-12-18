@@ -29,6 +29,7 @@ class KdaImpl(ABC):
         num_heads: int,
         head_dim: int,
         lower_bound: float,
+        partial_states: tuple[torch.Tensor, ...] | None = None,
     ) -> torch.Tensor:
         """Run convolution then KDA; conv_state=None requires a ReplayState
         owner."""
@@ -39,3 +40,5 @@ class KdaImpl(ABC):
 class KdaBuildSpec(BuildSpec[KdaImpl]):
     """Request a device-specific KDA implementation."""
     indexed_state: bool = False
+
+    causal_chunk: bool = False

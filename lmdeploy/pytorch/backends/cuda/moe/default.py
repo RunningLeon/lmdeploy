@@ -79,6 +79,47 @@ class TritonFusedMoEImpl(FusedMoEImpl):
                          fp32_acc=self.fp32_acc)
 
 
+class CanonicalTPFusedMoEImpl(TritonFusedMoEImpl):
+    def __init__(self, top_k, num_experts, group):
+        super().__init__(top_k, num_experts, output_scale=1.0, fp32_acc=True)
+        self.group = group
+
+    def forward(self, hidden_states, topk_weights, topk_ids, gate_up_weights, down_weights,
+                gate_up_bias=None, down_bias=None, expert_list=None, act_func=None):
+        if gate_up_bias is not None or down_bias is not None or expert_list is not None or act_func is None:
+            raise NotImplementedError('Canonical TP expert adapter requires bias-free EP1 and explicit activation')
+        from lmdeploy.pytorch.kernels.cuda.moe.canonical_tp import canonical_tp_moe
+        return canonical_tp_moe(hidden_states, gate_up_weights, down_weights,
+                                topk_weights, topk_ids, act_func, self.group)
+
+
+class CanonicalEPFusedMoEImpl(TritonFusedMoEImpl):
+    """Eager route-packet EP, without a transport-dependent weighted sum."""
+
+    def __init__(self, top_k: int, num_experts: int, group):
+        super().__init__(top_k, num_experts, renormalize=False, output_scale=1.0, fp32_acc=True)
+        self.group = group
+
+    def forward(self, hidden_states, topk_weights, topk_ids, gate_up_weights, down_weights,
+                gate_up_bias=None, down_bias=None, expert_list=None, act_func=None):
+        if gate_up_bias is not None or down_bias is not None or act_func is None:
+            raise NotImplementedError('Canonical EP requires explicit bias-free BF16 expert activation')
+        from lmdeploy.pytorch.kernels.cuda.moe.canonical_ep import canonical_ep_moe
+        hidden_states, topk_weights, topk_ids, split_size = split_inputs_by_attn_tp(
+            hidden_states, topk_weights, topk_ids)
+        ctx = get_step_ctx_manager().current_context()
+        dp = ctx.dp_meta if ctx is not None else None
+        if dp is not None and dp.dp_is_decoding:
+            from lmdeploy.pytorch.kernels.cuda.moe.canonical_ep import canonical_ep_decode
+            capacity = max(hidden_states.size(0), max(dp.dp_token_counts))
+            output = canonical_ep_decode(hidden_states, gate_up_weights, down_weights,
+                                              topk_weights, topk_ids, act_func, self.group, capacity)
+        else:
+            output = canonical_ep_moe(hidden_states, gate_up_weights, down_weights,
+                                      topk_weights, topk_ids, act_func, self.group)
+        return gather_outputs_by_attn_tp(output, split_size)
+
+
 # modify from dlblas: https://github.com/DeepLink-org/DLBlas
 class FusedMoENormal:
 

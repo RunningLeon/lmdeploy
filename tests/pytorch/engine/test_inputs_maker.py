@@ -1747,7 +1747,7 @@ def test_scoring_prefill_never_enters_decode_running_set():
     assert maker.running_seqs == []
 
 
-def test_prefill_running_update_filters_by_decode_need_not_logits_metadata():
+def test_mixed_prefill_running_rows_match_agent_until_finished_delta():
     long_seq = _DummySeq(history_ids=0, token_ids=1024, all_multimodals={}, input_multimodals={})
     scoring_seq = _DummySeq(history_ids=0, token_ids=16, all_multimodals={}, input_multimodals={})
     decode_seq = _DummySeq(history_ids=0, token_ids=16, all_multimodals={}, input_multimodals={})
@@ -1759,7 +1759,14 @@ def test_prefill_running_update_filters_by_decode_need_not_logits_metadata():
 
     maker.update_running_seqs([scoring_seq, decode_seq], model_inputs)
 
-    assert maker.running_seqs == [decode_seq]
+    assert maker.running_seqs == [scoring_seq, decode_seq]
+    scoring_seq.status = MessageStatus.STOPPED
+    decode_seq.status = MessageStatus.RUNNING
+    decode_seq.num_all_ids = 16
+    maker.engine_strategy = SimpleNamespace(get_num_decode_tokens=lambda: 1)
+    delta, valid, invalid = maker.create_model_inputs_delta_valid_only()
+    assert delta.indice_cpu.tolist() == [1]
+    assert valid == [decode_seq] and invalid == [scoring_seq]
 
 
 def test_last_long_context_chunk_runs_as_prefill_on_prefill_turn():
@@ -2190,3 +2197,19 @@ def test_dp_feedback_across_prefetched_poll_and_idle_peer(peer_did_work):
     maker.send_next_inputs = AsyncMock(return_value=(None, None))
     asyncio.run(loop._main_loop_try_send_next_inputs())
     assert maker._next_dp_round is None
+
+
+@pytest.mark.parametrize('speculative', [False, True])
+@pytest.mark.parametrize('max_new_tokens', [0, 24])
+def test_decode_retention_is_not_inferred_from_internal_logits(speculative, max_new_tokens):
+    seq = _DummySeq(history_ids=0, token_ids=16, all_multimodals={}, input_multimodals={})
+    seq.sampling_param.max_new_tokens = max_new_tokens
+    seq.return_logits = max_new_tokens == 0
+    maker = _make_policy_maker(seq)
+    maker.spec_decoding = speculative
+    task = inputs_maker_module._ForwardInputsTask(maker, prefill=True, enable_empty=False)
+    task.result.running = [seq]
+    task.result.inputs = _fake_model_inputs()
+    payload = task._build_payload()
+    assert payload['retain_prefill'] == (max_new_tokens > 0)
+    assert payload['return_logits'] == (speculative or max_new_tokens == 0)

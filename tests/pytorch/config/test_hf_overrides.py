@@ -116,3 +116,26 @@ def test_config_builder_qwen35_mtp_reuses_main_dist_config(monkeypatch):
 
     assert result is expected
     assert captured['dist_config'] is dist_config
+
+
+def test_hf_overrides_precede_cache_geometry_builder(monkeypatch):
+    from transformers import PretrainedConfig
+    from lmdeploy.pytorch import transformers as pytorch_transformers
+    from lmdeploy.pytorch.configurations import AutoModelConfigBuilder
+
+    def config(*args, **kwargs):
+        return PretrainedConfig(num_hidden_layers=1, torch_dtype='float16',
+                                text_config=PretrainedConfig(causal_state=False))
+
+    def build(cls, hf_config, model_path=None, **kwargs):
+        assert hf_config.text_config.causal_state is True
+        return ModelConfig(hidden_size=16, num_layers=hf_config.num_hidden_layers,
+                           num_attention_heads=2, num_key_value_heads=2, bos_token_id=1,
+                           eos_token_id=[2], head_dim=8, dtype=torch.float16, vocab_size=32,
+                           hf_config=hf_config, llm_config=hf_config)
+
+    monkeypatch.setattr(pytorch_transformers, 'config_from_pretrained', config)
+    monkeypatch.setattr(AutoModelConfigBuilder, 'build', classmethod(build))
+    result = ModelConfig.from_pretrained('fake-model', hf_overrides={
+        'num_hidden_layers': 4, 'text_config': {'causal_state': True}})
+    assert result.num_layers == 4

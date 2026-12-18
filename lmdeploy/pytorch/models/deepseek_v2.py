@@ -759,7 +759,7 @@ class DeepseekV2MoE(nn.Module):
                 dtype=dtype,
                 device=device,
                 info=eplb_dispatch_info,
-                routed_scaling_factor=type(self).router_routed_scaling_factor,
+                routed_scaling_factor=self.router_routed_scaling_factor,
             )
         else:
             self.gate = MoEGate(
@@ -767,7 +767,7 @@ class DeepseekV2MoE(nn.Module):
                 dtype=dtype,
                 device=device,
                 info=None,
-                routed_scaling_factor=type(self).router_routed_scaling_factor,
+                routed_scaling_factor=self.router_routed_scaling_factor,
             )
         self.experts = build_fused_moe(
             self.hidden_dim,
@@ -781,7 +781,7 @@ class DeepseekV2MoE(nn.Module):
             quant_config=quantization_config,
             layer_idx=layer_idx,
             act_func=type(self).fused_moe_act_func,
-            output_scale=type(self).fused_moe_output_scale,
+            output_scale=self.fused_moe_output_scale,
             fp32_acc=type(self).fused_moe_fp32_acc,
             prefix=add_prefix('experts', prefix),
         )

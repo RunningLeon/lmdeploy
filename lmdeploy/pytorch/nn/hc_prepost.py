@@ -22,11 +22,13 @@ def _cast_fp32(x: torch.Tensor) -> torch.Tensor:
 class HcPrePost(nn.Module):
     """Hyper-connection Pre, Post and normalized decode boundaries."""
 
-    def __init__(self, hc_mult: int, sinkhorn_iters: int = 20, eps: float = 1e-6, *, avoid_gemv: bool = False):
+    def __init__(self, hc_mult: int, sinkhorn_iters: int = 20, eps: float = 1e-6, *, avoid_gemv: bool = False,
+                 canonical: bool = False):
         super().__init__()
         self.avoid_gemv = avoid_gemv
         deterministic = get_build_model_context().enable_deterministic
         self.fused_decode = envs.fused_mhc_decode and not deterministic
+        self.canonical = canonical
         self.impl = get_backend().build_op(
             HCPrePostBuildSpec(hc_mult=hc_mult, sinkhorn_iters=sinkhorn_iters, eps=eps),
             enable_deterministic=deterministic,
@@ -70,6 +72,13 @@ class HcPrePost(nn.Module):
         x_fp32: torch.Tensor | None = None,
         projection_weight: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.canonical:
+            from lmdeploy.pytorch.kernels.cuda.mhc import mhc_norm, mhc_pre
+            y, post, comb = mhc_pre(x, hc_fn.to(x.dtype), hc_scale, hc_base,
+                                    self.impl.hc_mult, self.impl.sinkhorn_iters, self.impl.eps, norm_eps)
+            if norm_weight is not None:
+                y = mhc_norm(y, norm_weight, norm_eps)
+            return y, post, comb
         from lmdeploy.pytorch.nn.norm import rms_scale
         hidden_states, dtype = x, x.dtype
         if x_fp32 is not None:
@@ -101,8 +110,14 @@ class HcPrePost(nn.Module):
 
     def post_expand(self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor,
                     comb: torch.Tensor) -> torch.Tensor:
+        if self.canonical:
+            from lmdeploy.pytorch.kernels.cuda.mhc_post import hc_post_fused
+            return hc_post_fused(x, residual, post, comb)
         return self.impl.post_expand(x, residual, post, comb)
 
     def post_expand_with_fp32(self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor,
                               comb: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.canonical:
+            out = self.post_expand(x, residual, post, comb)
+            return out, out.float()
         return self.impl.post_expand_with_fp32(x, residual, post, comb)

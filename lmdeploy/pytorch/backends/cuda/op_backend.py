@@ -65,7 +65,7 @@ class CudaOpsBackend(DefaultOpsBackend):
             return cast(ImplT, TritonSiluAndMulImpl(spec.inplace))
         if isinstance(spec, KdaBuildSpec):
             from .kda import CudaKdaImpl
-            return cast(ImplT, CudaKdaImpl(indexed_state=spec.indexed_state))
+            return cast(ImplT, CudaKdaImpl(indexed_state=spec.indexed_state, causal_chunk=spec.causal_chunk))
         if isinstance(spec, ApplyRotaryEmbBuildSpec):
             from .apply_rotary_emb import TritonApplyRotaryEmbImpl
             return cast(ImplT, TritonApplyRotaryEmbImpl(enable_fp32_compute=spec.enable_fp32_compute))
@@ -150,7 +150,7 @@ class CudaOpsBackend(DefaultOpsBackend):
             return cast(ImplT, _build_causal_conv1d(indexed_state=spec.indexed_state))
         if isinstance(spec, GatedDeltaMetaBuildSpec):
             from .gated_delta_rule import CudaGatedDeltaMetaImpl
-            return cast(ImplT, CudaGatedDeltaMetaImpl(indexed_state=spec.indexed_state))
+            return cast(ImplT, CudaGatedDeltaMetaImpl(indexed_state=spec.indexed_state, causal_kda=spec.causal_kda))
         if isinstance(spec, GatedDeltaRuleBuildSpec):
             from .gated_delta_rule import CudaGatedDeltaRuleImpl
             return cast(ImplT, CudaGatedDeltaRuleImpl(indexed_state=spec.indexed_state))

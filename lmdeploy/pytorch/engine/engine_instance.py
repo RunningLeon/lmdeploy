@@ -111,18 +111,9 @@ def _lazy_create_ray_store():
     global _SHARED_STORE
     if _SHARED_STORE is None:
         import ray
-        name = 'shared_store'
-        try:
-            _SHARED_STORE = ray.get_actor(name, namespace='lmdeploy')
-        except ValueError:
-            try:
-                _SHARED_STORE = ray.remote(num_cpus=0,)(SharedStore).options(
-                    name=name,
-                    namespace='lmdeploy',
-                    lifetime='detached',
-                ).remote()
-            except ray.exceptions.ActorAlreadyExistsError:
-                _SHARED_STORE = ray.get_actor(name, namespace='lmdeploy')
+        _SHARED_STORE = ray.remote(num_cpus=0)(SharedStore).options(
+            name='shared_store', namespace='lmdeploy', lifetime='detached', get_if_exists=True,
+        ).remote()
 
 
 class EngineInstance(EngineInstanceBase):

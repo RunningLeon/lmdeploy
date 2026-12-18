@@ -748,6 +748,15 @@ class ModelConfig:
         online_dspark = (is_draft_model and spec_method == 'dspark' and model_format == 'fp8'
                          and getattr(hf_config, 'quantization_config', None) is not checkpoint_quant)
 
+        # Model-specific cache geometry must be derived from the effective HF
+        # configuration, not from the pre-override artifact. In particular,
+        # recurrent policies can own additional versioned state banks.
+        fp32_lm_head = False
+        if hf_overrides is not None:
+            logger.warning(f'Overriding HF config with {hf_overrides}')
+            fp32_lm_head = hf_overrides.get('fp32_lm_head', False)
+            override_hf_config(hf_config, hf_overrides)
+
         model_config = cls.from_hf_config(
             hf_config,
             pretrained_model_name_or_path,
@@ -760,12 +769,6 @@ class ModelConfig:
             replayssm_buffer_len=replayssm_buffer_len,
             device_type=device_type,
         )
-        fp32_lm_head = False
-        if hf_overrides is not None:
-            logger.warning(f'Overriding HF config with {hf_overrides}')
-            fp32_lm_head = hf_overrides.get('fp32_lm_head', False)
-            override_hf_config(model_config.hf_config, hf_overrides)
-
         if online_dspark:
             # Only the backbone is quantized online. Keep the exclusion in the HF
             # policy (also serialized for Store identity), alongside user overrides.

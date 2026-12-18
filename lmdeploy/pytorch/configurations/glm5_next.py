@@ -17,6 +17,11 @@ from lmdeploy.pytorch.consts import (
     GDN_REPLAY_K_CACHE_NAME,
     GDN_REPLAY_RAW_K_CACHE_NAME,
     GDN_REPLAY_RAW_V_CACHE_NAME,
+    GLM5_KDA_CAUSAL_ENTRY_STATE,
+    GLM5_KDA_CAUSAL_QKV_STATE,
+    GLM5_KDA_CAUSAL_GATE_STATE,
+    GLM5_KDA_CAUSAL_BETA_STATE,
+
     GLM5_KDA_CONV_STATE,
     GLM5_KDA_RECURRENT_STATE,
     GLM5_KPOOL_TAIL_K_STATE,
@@ -292,6 +297,10 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
             raise ValueError('GLM-5.3 KPool attention requires an unsharded KV cache. Use dcp=1.')
 
         text_config = hf_config.text_config
+        for field in ('kda_causal_chunk', 'mhc_canonical', 'mla_canonical', 'moe_canonical', 'linear_canonical'):
+            if hasattr(hf_config, field):
+                setattr(text_config, field, getattr(hf_config, field))
+        causal_kda = getattr(text_config, 'kda_causal_chunk', False)
         if text_config.index_kpool != 4:
             raise ValueError('GLM-5.3 currently requires index_kpool=4 for its 64-token cache owner.')
         quant_config = getattr(hf_config, 'quantization_config', None)
@@ -345,7 +354,12 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
         config.k_head_dim = text_config.kv_lora_rank
         # CUDA stores exact-boundary KDA units; KPool remains request-private.
         # Store resumes on 64-token boundaries, where the KPool tail is empty.
-        config.state_cache_is_indexed = kwargs.get('device_type', 'cuda') in ('cuda', 'auto')
+        if causal_kda and enable_replayssm:
+            raise NotImplementedError('Canonical causal64 cannot use ReplaySSM state banks')
+        # The canonical contract retains full conv history and a causal64 operand ring.
+        # Preserve upstream compact state for native KDA only.
+        config.state_cache_is_indexed = (not causal_kda and
+                                         kwargs.get('device_type', 'cuda') in ('cuda', 'auto'))
         ring_shape = ((num_spec_tokens + 1,) if num_spec_tokens else ()) if not config.state_cache_is_indexed else ()
         config.state_cache_specs = [
             StateCacheSpec(
@@ -355,7 +369,7 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
                 torch.bfloat16,
             ),
             StateCacheSpec(
-                GLM5_KDA_RECURRENT_STATE,
+                GLM5_KDA_CAUSAL_ENTRY_STATE if causal_kda else GLM5_KDA_RECURRENT_STATE,
                 (num_linear_layers, *ring_shape, local_heads, head_dim, head_dim),
                 torch.float32,
             ),
@@ -379,6 +393,15 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
                 prefix_checkpoint=False,
             ),
         ]
+        if causal_kda:
+            config.state_cache_specs.extend([
+                StateCacheSpec(GLM5_KDA_CAUSAL_QKV_STATE,
+                               (num_linear_layers, *ring_shape, 64, 3, local_heads, head_dim), torch.bfloat16),
+                StateCacheSpec(GLM5_KDA_CAUSAL_GATE_STATE,
+                               (num_linear_layers, *ring_shape, 64, local_heads, head_dim), torch.float32),
+                StateCacheSpec(GLM5_KDA_CAUSAL_BETA_STATE,
+                               (num_linear_layers, *ring_shape, 64, local_heads), torch.float32),
+            ])
         # Scheduler compatibility: named specs own allocation, while this
         # bridge keeps hybrid state checkpointing enabled in legacy callers.
         config.states_shapes = [

@@ -54,3 +54,8 @@ def dsa_packed_indexer_k_cache_shape(entries_per_block: int, head_dim: int) -> t
 # Shared exact-boundary payloads; Replay runtime uses auxiliary request IDs.
 GDN_REPLAY_SHARED_STATE_CACHE_NAME = 'gdn_replay_shared_state'
 GDN_REPLAY_SHARED_CONV_CACHE_NAME = 'gdn_replay_shared_conv'
+# Policy-versioned bounded causal64 operands; checkpoint these banks together.
+GLM5_KDA_CAUSAL_ENTRY_STATE = 'glm5_kda_causal64_v1_entry'
+GLM5_KDA_CAUSAL_QKV_STATE = 'glm5_kda_causal64_v1_qkv'
+GLM5_KDA_CAUSAL_GATE_STATE = 'glm5_kda_causal64_v1_gate'
+GLM5_KDA_CAUSAL_BETA_STATE = 'glm5_kda_causal64_v1_beta'

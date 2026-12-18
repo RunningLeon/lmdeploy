@@ -130,14 +130,15 @@ def kpool_decode_update_cuda(keys, scores, tail_keys, tail_scores, state_ids,
 
 
 def kpool_raw_decode_update_cuda(keys, scores, raw_keys, raw_scores, state_ids, q_seqlens, kv_seqlens,
-                                  cu_seqlens_q, packed_cache, block_offsets, ape, pool_size, round_scale):
+                                  cu_seqlens_q, packed_cache, block_offsets, ape, pool_size, round_scale,
+                                  *, compression_mode='decode'):
     """Fuse raw-ring decode state updates while retaining compact cache
     addressing."""
     cache_keys, cache_scales = kpool_packed_cache_views(packed_cache, keys.size(-1))
     closed_keys, closed_scores, groups, valid = update_raw_kpool(
         keys, scores, raw_keys, raw_scores, state_ids, q_seqlens, kv_seqlens, cu_seqlens_q, pool_size)
     values, scales = kpool_compress_quantize_cuda(
-        closed_keys, closed_scores, ape, mode='decode', round_scale=round_scale,
+        closed_keys, closed_scores, ape, mode=compression_mode, round_scale=round_scale,
         valid=valid, out_dtype=cache_keys.dtype)
     fill_indexed_key_cache(values, scales, groups, valid, block_offsets,
                            cache_keys, cache_scales,

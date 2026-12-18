@@ -118,6 +118,21 @@ class TestBlockTrie(BlockTrieTestMixin):
         assert scored.prefix_cache.recompute_overlap.fresh_block_range is None
         assert scored.prefix_cache.trie_cursor.prefix_len == block_size * 3
 
+    def test_raw_logits_cannot_skip_requested_prompt_rows(self, block_trie, scheduler):
+        sess = scheduler.add_session(0)
+        block_size = sess.seq_meta.block_size
+        token_ids = list(range(block_size * 3 + 1))
+        cached = sess.add_sequence(token_ids)
+        scheduler.block_manager.allocate(cached)
+        block_trie.allocate(cached)
+        scored = sess.add_sequence(token_ids, sampling_param=SamplingParam(max_new_tokens=0, out_logits=True))
+        assert scored.get_prefix_cache_max_candidate_step() == 0
+        block_trie.match(scored)
+        assert scored.num_history_ids == 0
+        ordinary = sess.add_sequence(token_ids)
+        block_trie.match(ordinary)
+        assert ordinary.num_history_ids == block_size * 3
+
     def test_logprob_start_minus_one_preserves_prefix_match_limit(self, block_trie, scheduler):
         sess = scheduler.add_session(0)
         block_size = sess.seq_meta.block_size
@@ -841,3 +856,40 @@ class TestBlockTrie(BlockTrieTestMixin):
         assert block3_identity[0] is seq.prefix_cache.multimodal_spans[2]
         assert len(seq.prefix_cache.block_extra_identity) == 4
         assert seq.prefix_cache.num_indexed_spans == 3
+
+
+@pytest.mark.parametrize('ssm', [False, True])
+def test_clear_after_drain_releases_kv_and_checkpoint_ownership(scheduler, ssm_scheduler, ssm):
+    scheduler = ssm_scheduler if ssm else scheduler
+    trie = scheduler.block_trie
+    size = scheduler.seq_meta.block_size
+    tokens = list(range(size * 2))
+    seq = scheduler.add_session(991).add_sequence(tokens)
+    scheduler.block_manager.allocate(seq)
+    trie.allocate(seq)
+    if ssm:
+        slot = trie.state_checkpoints.reserve_save(seq)
+        assert slot >= 0
+        assert trie.state_checkpoints.publish_save(seq)
+    blocks = seq.logical_blocks.get_real_blocks().copy()
+    scheduler.end_session(991)
+    assert all(trie.allocator.get_ref_count(blocks) == 1)
+    trie.clear()
+    assert not trie.leaves and not trie._roots
+    assert all(trie.allocator.get_ref_count(blocks) == 0)
+    assert not list(trie._checkpoint_index.unique_nodes())
+    fresh = scheduler.add_session(992).add_sequence(tokens + [42])
+    trie.match(fresh)
+    assert fresh.num_history_ids == 0
+    trie.clear()  # idempotent with an unmatched request
+
+
+def test_clear_rejects_live_kv_owner(block_trie, block_mgr, scheduler):
+    seq = scheduler.add_session(993).add_sequence([1] * 32)
+    block_mgr.allocate(seq)
+    block_trie.allocate(seq)
+    with pytest.raises(RuntimeError, match='referenced prefix-cache blocks'):
+        block_trie.clear()
+    assert block_trie._roots
+    scheduler.end_session(993)
+    block_trie.clear()

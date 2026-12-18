@@ -3,6 +3,7 @@
 
 import functools
 
+import torch
 import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
@@ -114,12 +115,15 @@ def _fp8_gemm_nt_single_partition_tile(
     num_buffers: gl.constexpr,
     num_warps: gl.constexpr,
     off_m, off_n, a_row_base, b_row_base, d_row_base,
+    initial_ptr=None,
+    initial_stride: gl.constexpr = 0,
+    ragged_output_ptr=None,
 ):
     # These are compile-time contract checks: they improve compiler failures
     # without adding instructions or latency to the generated kernel.
     gl.static_assert(a_desc.dtype == gl.float8e4nv, 'A must use FP8 E4M3')
     gl.static_assert(b_desc.dtype == gl.float8e4nv, 'B must use FP8 E4M3')
-    gl.static_assert(d_desc.dtype == gl.bfloat16, 'output must use BF16')
+    gl.static_assert((d_desc.dtype == gl.bfloat16) or (d_desc.dtype == gl.float32), 'output must use BF16 or FP32')
     gl.static_assert(a_scale_ptr.dtype.element_ty == gl.float32, 'A scales must use FP32')
     gl.static_assert(b_scale_ptr.dtype.element_ty == gl.float32, 'B scales must use FP32')
     gl.static_assert(isinstance(a_desc.layout, gl.NVMMASharedLayout), 'A descriptor must use an NVMMA layout')
@@ -174,7 +178,14 @@ def _fp8_gemm_nt_single_partition_tile(
 
     # final_acc is the long-lived, scaled FP32 result. raw_acc contains only one
     # unscaled K-block partial so it can be promoted before entering final_acc.
-    final_acc = gl.zeros((block_m, block_n), dtype=gl.float32, layout=acc_layout)
+    if initial_ptr is not None:
+        gl.static_assert(not transpose_output, 'continuation uses logical M/N orientation')
+        initial_rows = off_m + gl.arange(0, block_m, layout=gl.SliceLayout(1, acc_layout))
+        initial_cols = off_n + gl.arange(0, block_n, layout=gl.SliceLayout(0, acc_layout))
+        final_acc = gl.load(initial_ptr + initial_rows[:, None] * initial_stride + initial_cols[None, :],
+                            mask=(initial_rows[:, None] < M) & (initial_cols[None, :] < initial_stride), other=0.0)
+    else:
+        final_acc = gl.zeros((block_m, block_n), dtype=gl.float32, layout=acc_layout)
     raw_acc = warpgroup_mma_init(gl.zeros_like(final_acc))
     if transpose_output:
         a_scale = gl.zeros((block_n, ), dtype=gl.float32, layout=scale_layout) + 1.0
@@ -193,7 +204,7 @@ def _fp8_gemm_nt_single_partition_tile(
     )
 
     num_k_blocks: gl.constexpr = K // block_k
-    num_preloads: gl.constexpr = min(num_buffers - 2, num_k_blocks)
+    num_preloads: gl.constexpr = num_buffers - 2 if num_buffers - 2 < num_k_blocks else num_k_blocks
     for k_block_idx in gl.static_range(0, num_preloads):
         stage_idx = k_block_idx % num_buffers
         ready_barrier = ready_bars.index(stage_idx)
@@ -341,17 +352,23 @@ def _fp8_gemm_nt_single_partition_tile(
 
     for stage_idx in gl.static_range(0, num_buffers):
         mbarrier.invalidate(ready_bars.index(stage_idx))
-    d_smem = gl.allocate_shared_memory(d_desc.dtype, d_desc.block_type.shape, d_desc.layout)
-    if transpose_output:
-        d_smem.store(final_acc.permute(1, 0).to(d_desc.dtype))
+    if ragged_output_ptr is not None:
+        rows = off_m + gl.arange(0, block_m, layout=gl.SliceLayout(1, acc_layout))
+        cols = off_n + gl.arange(0, block_n, layout=gl.SliceLayout(0, acc_layout))
+        gl.store(ragged_output_ptr + rows[:, None].to(gl.int64) * initial_stride + cols[None, :],
+                 final_acc, (rows[:, None] < M) & (cols[None, :] < initial_stride))
     else:
-        d_smem.store(final_acc.to(d_desc.dtype))
-    fence_async_shared()
-    if transpose_output:
-        tma.async_copy_shared_to_global(d_desc, [off_n + d_row_base, off_m], d_smem)
-    else:
-        tma.async_copy_shared_to_global(d_desc, [off_m + d_row_base, off_n], d_smem)
-    tma.store_wait(pendings=0)
+        d_smem = gl.allocate_shared_memory(d_desc.dtype, d_desc.block_type.shape, d_desc.layout)
+        if transpose_output:
+            d_smem.store(final_acc.permute(1, 0).to(d_desc.dtype))
+        else:
+            d_smem.store(final_acc.to(d_desc.dtype))
+        fence_async_shared()
+        if transpose_output:
+            tma.async_copy_shared_to_global(d_desc, [off_n + d_row_base, off_m], d_smem)
+        else:
+            tma.async_copy_shared_to_global(d_desc, [off_m + d_row_base, off_n], d_smem)
+        tma.store_wait(pendings=0)
 
 
 @gluon.jit
@@ -371,12 +388,14 @@ def _fp8_gemm_nt_single_partition_kernel(
     scale_block_n: gl.constexpr,
     num_buffers: gl.constexpr,
     num_warps: gl.constexpr,
+    initial_ptr=None,
+    initial_stride: gl.constexpr = 0,
 ):
     # Keep errors at this public kernel boundary, preserving their exception
     # type when the arithmetic body is inlined from the shared tile helper.
     gl.static_assert(a_desc.dtype == gl.float8e4nv, 'A must use FP8 E4M3')
     gl.static_assert(b_desc.dtype == gl.float8e4nv, 'B must use FP8 E4M3')
-    gl.static_assert(d_desc.dtype == gl.bfloat16, 'output must use BF16')
+    gl.static_assert((d_desc.dtype == gl.bfloat16) or (d_desc.dtype == gl.float32), 'output must use BF16 or FP32')
     gl.static_assert(a_scale_ptr.dtype.element_ty == gl.float32, 'A scales must use FP32')
     gl.static_assert(b_scale_ptr.dtype.element_ty == gl.float32, 'B scales must use FP32')
     gl.static_assert(stride_asm == 1, 'A scales must be column-major')
@@ -394,7 +413,8 @@ def _fp8_gemm_nt_single_partition_kernel(
     _fp8_gemm_nt_single_partition_tile(
         a_desc, a_scale_ptr, b_desc, b_scale_ptr, d_desc, M, K,
         stride_asm, stride_ask, stride_bsn, stride_bsk, transpose_output,
-        scale_block_n, num_buffers, num_warps, off_m, off_n, 0, 0, 0)
+        scale_block_n, num_buffers, num_warps, off_m, off_n, 0, 0, 0,
+        initial_ptr=initial_ptr, initial_stride=initial_stride)
 
 
 @gluon.jit
@@ -1086,7 +1106,8 @@ def _make_matrix_descriptors(a_quant, b_quant, output, block_m, block_n):
     d_block_shape = [block_m, block_n]
     a_layout = gl.NVMMASharedLayout.get_default_for(a_block_shape, gl.float8e4nv)
     b_layout = gl.NVMMASharedLayout.get_default_for(b_block_shape, gl.float8e4nv)
-    d_layout = gl.NVMMASharedLayout.get_default_for(d_block_shape, gl.bfloat16)
+    d_dtype = gl.float32 if output.dtype == torch.float32 else gl.bfloat16
+    d_layout = gl.NVMMASharedLayout.get_default_for(d_block_shape, d_dtype)
 
     a_desc = TensorDescriptor.from_tensor(a_quant, a_block_shape, a_layout)
     b_desc = TensorDescriptor.from_tensor(b_quant, b_block_shape, b_layout)
@@ -1120,10 +1141,10 @@ def _get_transpose_m_limit(k):
     return 8
 
 
-def _launch_single_partition(a_quant, a_scale, b_quant, b_scale, output):
+def _launch_single_partition(a_quant, a_scale, b_quant, b_scale, output, initial=None):
     m, n = output.shape
     k = a_quant.size(-1)
-    transpose_output = m <= _get_transpose_m_limit(k) and k >= 4096
+    transpose_output = output.dtype == torch.bfloat16 and m <= _get_transpose_m_limit(k) and k >= 4096
     block_m = 64
     # Transposing the GEMM makes WGMMA's flexible N dimension represent the
     # small logical M dimension. Use BN8 for slices and BN16 at exactly M=32;
@@ -1168,6 +1189,8 @@ def _launch_single_partition(a_quant, a_scale, b_quant, b_scale, output):
         scale_block_n=SCALE_BLOCK_N,
         num_buffers=num_buffers,
         num_warps=num_warps,
+        initial_ptr=initial,
+        initial_stride=n if initial is not None else 0,
     )
 
 
@@ -1340,3 +1363,58 @@ def grouped_fp8_gemm_nt_masked(a, b, output, masked_m):
         a_scale.stride(0), b_scale.stride(0), *a_scale.stride()[1:], *b_scale.stride()[1:],
         num_buffers=8, num_warps=4)
     return output
+def fp8_gemm_nt_accumulate(a, b, d, initial=None):
+    """Continue K128 WGMMA promotion in FP32 across ordered TP owners.
+
+    Unlike summing independently rounded GEMMs, ``initial`` enters the first
+    block's FMA. Only scheduling changes: the native K128 arithmetic and final
+    BF16 rounding (performed by the caller after the last owner) are preserved.
+    """
+    if d.dtype != torch.float32 or not d.is_contiguous():
+        raise ValueError('FP8 continuation requires contiguous FP32 output')
+    if initial is not None and (initial.shape != d.shape or initial.dtype != d.dtype or not initial.is_contiguous()):
+        raise ValueError('Initial accumulator must match the contiguous FP32 output')
+    _launch_single_partition(*a, *b, d, initial)
+
+
+@gluon.jit
+def _fp8_grouped_accumulate_kernel(ADesc, XS, BDesc, WS, DDesc, Y, Initial, RowEnds, BlockEnds,
+                                   E: gl.constexpr, N: gl.constexpr, K: gl.constexpr,
+                                   XSK: gl.constexpr, BE: gl.constexpr):
+    # Decode compact logical tile IDs entirely on device. Empty experts own
+    # zero tiles; the grid's safe upper bound needs no host count readback.
+    pid = gl.program_id(0)
+    offsets = gl.arange(0, BE, layout=gl.BlockedLayout([1], [32], [4], [0]))
+    ends = gl.load(BlockEnds + offsets, offsets < E, other=0x7fffffff)
+    expert = gl.sum((pid >= ends).to(gl.int32), 0)
+    if expert < E:
+        row_start = gl.load(RowEnds + expert - 1, expert > 0, other=0).to(gl.int32)
+        row_end = gl.load(RowEnds + expert).to(gl.int32)
+        block_start = gl.load(BlockEnds + expert - 1, expert > 0, other=0).to(gl.int32)
+        _fp8_gemm_nt_single_partition_tile(
+            ADesc, XS, BDesc, WS + expert * gl.cdiv(N, 128) * (K // 128),
+            DDesc, row_end, K, 1, XSK, K // 128, 1, False, 128, 6, 4,
+            (pid - block_start) * 64 + row_start, gl.program_id(1) * 64, 0, expert * N, 0,
+            initial_ptr=Initial, initial_stride=N, ragged_output_ptr=Y)
+
+
+def fp8_grouped_gemm_nt_accumulate(a, b, counts, initial):
+    """Grouped K128 continuation with device-only ragged expert metadata."""
+    aq, ass = a
+    bq, bs = b
+    e, n, k = bq.shape
+    m = aq.size(0)
+    if not (bq.is_contiguous() and bs.is_contiguous() and initial.is_contiguous()):
+        raise ValueError('Grouped FP8 continuation requires contiguous weight/scales/initial')
+    if initial.shape != (m, n) or initial.dtype != torch.float32 or k % 128 or n % 128:
+        raise ValueError('Grouped FP8 continuation requires aligned FP32 output and K128 weights')
+    out = torch.empty_like(initial)
+    if not m:
+        return out
+    row_ends = counts.cumsum(0)
+    block_ends = ((counts + 63) // 64).cumsum(0)
+    ad, bd, dd = _make_matrix_descriptors(aq, bq.flatten(0, 1), out, 64, 64)
+    _fp8_grouped_accumulate_kernel[(triton.cdiv(m, 64) + e - 1, triton.cdiv(n, 64))](
+        ad, ass, bd, bs, dd, out, initial, row_ends, block_ends,
+        e, n, k, ass.stride(1), triton.next_power_of_2(e), num_warps=4)
+    return out

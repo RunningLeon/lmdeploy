@@ -104,6 +104,25 @@ class Qwen3_5ModelConfigBuilder(AutoModelConfigBuilder):
             replayssm_buffer_len=kwargs.get('replayssm_buffer_len', 16),
         )
 
+        if getattr(hf_config, 'canonical_gdn_chunk', False) and not is_draft_model:
+            if tp != 1 or num_spec_tokens not in (0, 3) or enable_replayssm or device_type not in ('cuda', 'auto'):
+                raise NotImplementedError('Canonical Qwen GDN currently requires CUDA TP1 AR or MTP3 without ReplaySSM')
+            if head_k_dim != 128 or head_v_dim != 128 or dtype != torch.bfloat16:
+                raise NotImplementedError('Canonical Qwen GDN requires native BF16 128-dimensional heads')
+            cfg.state_cache_is_indexed = False
+            if num_spec_tokens and spec_method != 'qwen3_5_mtp':
+                raise NotImplementedError('Canonical Qwen GDN only qualifies the native MTP draft')
+            ring = (num_spec_tokens + 1,) if num_spec_tokens else ()
+            shapes = [
+                ((num_delta_layers, conv_dim, text_config.linear_conv_kernel_dim + num_spec_tokens), dtype),
+                ((num_delta_layers, *ring, num_v_heads, head_v_dim, head_k_dim), torch.float32),
+                ((num_delta_layers, *ring, 64, 3, num_v_heads, head_v_dim), dtype),
+                ((num_delta_layers, *ring, 64, num_v_heads), torch.float32),
+                ((num_delta_layers, *ring, 64, num_v_heads), dtype),
+            ]
+            cfg.states_shapes = shapes
+            cfg.state_cache_specs = [StateCacheSpec('qwen_gdn_' + name, shape, dt) for name, (shape, dt) in
+                                     zip(('conv', 'entry', 'qkv_tail', 'gate_tail', 'beta_tail'), shapes)]
         cfg.use_mrope = True
 
         # for spec

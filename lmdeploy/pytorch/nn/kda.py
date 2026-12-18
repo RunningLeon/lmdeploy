@@ -13,10 +13,10 @@ from lmdeploy.pytorch.models.patch import get_build_model_context
 class Kda(nn.Module):
     """Backend-dispatched Kimi Delta Attention recurrence."""
 
-    def __init__(self):
+    def __init__(self, causal_chunk: bool = False):
         super().__init__()
         self.impl = get_backend().build_op(
-            KdaBuildSpec(indexed_state=get_build_model_context().state_cache_is_indexed),
+            KdaBuildSpec(indexed_state=get_build_model_context().state_cache_is_indexed, causal_chunk=causal_chunk),
             enable_deterministic=get_build_model_context().enable_deterministic,
         )
 
@@ -35,6 +35,7 @@ class Kda(nn.Module):
         num_heads: int,
         head_dim: int,
         lower_bound: float,
+        partial_states: tuple[torch.Tensor, ...] | None = None,
     ) -> torch.Tensor:
         return self.impl.forward(
             mixed_qkv=mixed_qkv,
@@ -50,4 +51,5 @@ class Kda(nn.Module):
             num_heads=num_heads,
             head_dim=head_dim,
             lower_bound=lower_bound,
+            partial_states=partial_states,
         )

@@ -39,7 +39,10 @@ def _store_state(state: torch.Tensor, value: torch.Tensor,
 class CudaKdaImpl(KdaImpl):
     """FLA prefill and shared channelwise gated-delta decode."""
 
-    def __init__(self, indexed_state: bool = False):
+    def __init__(self, indexed_state: bool = False, causal_chunk: bool = False):
+        self.causal_chunk = causal_chunk
+        if indexed_state and causal_chunk:
+            raise NotImplementedError("Canonical causal64 and indexed KDA state cannot share an ABI")
         self.indexed_state = indexed_state
         self.flashkda_prefill = None
         self.flashkda_supports_checkpoints = False
@@ -112,6 +115,78 @@ class CudaKdaImpl(KdaImpl):
 
         self._piecewise_forward = piecewise_forward
         self.forward = piecewise_forward
+
+    def _forward_causal_spec(self, mixed_qkv, raw_gate, raw_beta, conv_state,
+                             recurrent_state, partial_states, metadata, **kwargs):
+        """Checkpoint the bounded causal64 ABI at every verified history length.
+
+        A speculative ring owns entry + all partial operands together. Rejected
+        futures never become the next read slot. Verification reuses the exact
+        AR transition, bounded by the configured proposal width, not history.
+        """
+        from lmdeploy.pytorch.kernels.cuda.kda_state import causal_kda_verify
+        if partial_states is None or len(partial_states) != 3:
+            raise ValueError('Causal64 speculation requires all three operand rings')
+        history = metadata.cache_seqlens.long()
+        ring = metadata.num_spec_tokens + 1
+        ids = torch.where(metadata.valid_state, metadata.state_ids, -1).long()
+        batch = ids.numel()
+        read_slot = history.remainder(ring)
+        states = (recurrent_state, *partial_states)
+        local_states = [_state_select(state, ids, read_slot) for state in states]
+        width = kwargs['conv_weight'].shape[-1]
+        offsets = torch.arange(-width, 0, device=ids.device)
+        conv_cache = _select_state(conv_state, metadata)
+        read_offsets = (history[:, None] + offsets).remainder(conv_state.size(-1))
+        conv = conv_cache.gather(2, read_offsets[:, None].expand(-1, conv_cache.size(1), -1))
+        local = copy(metadata)
+        local.num_spec_tokens = 0
+        local.spec_state_offsets = local.spec_conv_offsets = None
+        local.state_ids = torch.arange(batch, device=ids.device)
+        local.origin_state_ids = torch.where(metadata.valid_state, local.state_ids, -1)
+
+        def store(lengths):
+            write_offsets = (lengths[:, None] + offsets).remainder(conv_state.size(-1))
+            conv_cache.scatter_(2, write_offsets[:, None].expand(-1, conv_cache.size(1), -1), conv)
+            for state, value in zip(states, local_states):
+                _state_scatter(state, ids, lengths.remainder(ring), value)
+
+        if not metadata.is_decoding:
+            output = self.forward(mixed_qkv, raw_gate, raw_beta,
+                                  conv_state=conv, recurrent_state=local_states[0],
+                                  partial_states=tuple(local_states[1:]), metadata=local, **kwargs)
+            store(history + metadata.cu_seqlens.diff())
+        else:
+            steps = mixed_qkv.size(1) // batch
+            if steps > ring:
+                raise ValueError('Causal64 verification exceeds its checkpoint ring')
+            heads, dim = kwargs['num_heads'], kwargs['head_dim']
+            weight = kwargs['conv_weight'].to(mixed_qkv.dtype)
+            if weight.dim() == 3:
+                weight = weight.squeeze(1)
+            bias = kwargs['conv_bias']
+            if bias is not None:
+                bias = bias.to(mixed_qkv.dtype)
+            inputs = mixed_qkv.reshape(batch, steps, -1)
+            mixed, _ = self.causal_conv1d_fwd(
+                x=inputs, weight=weight, bias=bias, residual=None,
+                initial_state=conv, output_final_state=False,
+                activation='silu', cu_seqlens=None)
+            q, k, v = [x.reshape(batch, steps, heads, dim)
+                       for x in mixed.split(heads * dim, dim=-1)]
+            lower_bound = kwargs['lower_bound']
+            if lower_bound is None or not -5.0 <= lower_bound < 0:
+                raise ValueError('Causal64 KDA requires log gates bounded in [-5, 0]')
+            gate = self.kda_gate(raw_gate.reshape(batch, steps, heads, dim).contiguous(),
+                                 kwargs['a_log'], kwargs['dt_bias'], lower_bound=lower_bound)
+            beta = raw_beta.reshape(batch, steps, heads).float().sigmoid()
+            output = causal_kda_verify(q, k, v, gate, beta, local_states, states, ids, history)
+            # Keep raw convolution inputs in the native W+S history ring.
+            write_offsets = (history[:, None] + torch.arange(steps, device=ids.device)).remainder(conv_state.size(-1))
+            conv_cache.scatter_(2, write_offsets[:, None].expand(-1, conv_cache.size(1), -1), inputs.transpose(1, 2))
+            output = output.reshape(1, batch * steps, heads, dim)
+        _store_state(conv_state, conv_cache, metadata)
+        return output
 
     def _forward_spec(self, mixed_qkv, raw_gate, raw_beta, conv_state,
                       recurrent_state, metadata, replay_state=None, **kwargs):
@@ -334,13 +409,32 @@ class CudaKdaImpl(KdaImpl):
         metadata: Any,
     ) -> torch.Tensor:
         selected_state = _select_state(conv_state, metadata)
+        if self.causal_chunk:
+            # XTuner keeps FP32 convolution masters/gradients but the declared
+            # forward operands are rounded to activation dtype. Initial HF
+            # weights can hide this distinction; optimizer updates cannot.
+            conv_weight = conv_weight.to(mixed_qkv.dtype)
+            if conv_bias is not None:
+                conv_bias = conv_bias.to(mixed_qkv.dtype)
         if conv_weight.dim() == 3:
             if conv_weight.size(1) != 1:
                 raise ValueError(
                     'KDA depthwise convolution weight must have shape '
                     '[D, 1, K].')
             conv_weight = conv_weight.squeeze(1)
-        if metadata.is_decoding:
+        if metadata.is_decoding and self.causal_chunk:
+            # FLA update uses a tree over taps; prefill uses ordered tap FMAs.
+            # A single rare BF16 rounding crossing is enough to break AR replay.
+            # Reuse the training/prefill contraction with one token per sequence,
+            # without constructing variable-length metadata or replaying history.
+            shape = mixed_qkv.shape
+            one_token = mixed_qkv.reshape(selected_state.size(0), 1, shape[-1])
+            mixed_qkv, final_state = self.causal_conv1d_fwd(
+                x=one_token, weight=conv_weight, bias=conv_bias, residual=None,
+                initial_state=selected_state, output_final_state=True,
+                activation='silu', cu_seqlens=None)
+            mixed_qkv = mixed_qkv.reshape(shape)
+        elif metadata.is_decoding:
             mixed_qkv, final_state = self.causal_conv1d_update(
                 x=mixed_qkv,
                 cache=selected_state,
@@ -377,6 +471,7 @@ class CudaKdaImpl(KdaImpl):
         num_heads: int,
         head_dim: int,
         lower_bound: float,
+        partial_states: tuple[torch.Tensor, ...] | None = None,
     ) -> torch.Tensor:
         if isinstance(recurrent_state, GatedDeltaReplayState):
             return self._forward_replay(
@@ -388,6 +483,12 @@ class CudaKdaImpl(KdaImpl):
                 mixed_qkv, raw_gate, raw_beta, conv_weight, conv_bias, a_log, dt_bias,
                 conv_state, recurrent_state, metadata, num_heads, head_dim, lower_bound)
         if (getattr(metadata, 'num_spec_tokens', 0) or 0) > 0:
+            if self.causal_chunk:
+                return self._forward_causal_spec(
+                    mixed_qkv, raw_gate, raw_beta, conv_state, recurrent_state, partial_states,
+                    metadata, conv_weight=conv_weight, conv_bias=conv_bias,
+                    a_log=a_log, dt_bias=dt_bias, num_heads=num_heads,
+                    head_dim=head_dim, lower_bound=lower_bound)
             return self._forward_spec(
                 mixed_qkv, raw_gate, raw_beta, conv_state, recurrent_state,
                 metadata, conv_weight=conv_weight, conv_bias=conv_bias,
@@ -409,6 +510,16 @@ class CudaKdaImpl(KdaImpl):
         raw_gate = raw_gate.unflatten(
             -1, (num_heads, head_dim)).contiguous()
         raw_beta = raw_beta.contiguous()
+        if self.causal_chunk:
+            from lmdeploy.pytorch.kernels.cuda.kda_state import causal_kda_step
+            if partial_states is None or len(partial_states) != 3:
+                raise ValueError('Causal64 KDA requires its three policy-versioned operand banks')
+            if lower_bound is None or not -5.0 <= lower_bound < 0:
+                raise ValueError('Causal64 KDA requires log gates bounded in [-5, 0]')
+            gate = self.kda_gate(raw_gate, a_log, dt_bias, lower_bound=lower_bound)
+            beta = raw_beta.float().sigmoid()
+            return causal_kda_step(q, k, v, gate, beta, recurrent_state, *partial_states,
+                                   metadata.origin_state_ids, metadata.causal_history, metadata.causal_layout)
         selected_state = _select_state(recurrent_state, metadata)
 
         if metadata.is_decoding:

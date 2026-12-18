@@ -46,19 +46,19 @@ class LinearWeightsBlockedF8(LinearWeights):
         weight_scale_inv = torch.nn.Parameter(weight_scale_inv, requires_grad=False)
         self.register_parameter('weight_scale_inv', weight_scale_inv)
 
+        # Backend finalization replaces Parameter objects. Keep the base loader
+        # on its owning module so subsequent live updates retain the policy.
         if self.ep:
-            self.weight._base_weight_loader = self.weight.weight_loader
+            self._base_weight_loader = self.weight.weight_loader
             self.weight_scale_inv.weight_loader = self.weight_loader_scale_ep
         else:
-            self.weight._base_weight_loader = self.weight_loader_tp_blocked_fp8
+            self._base_weight_loader = self.weight_loader_tp_blocked_fp8
             self.weight_scale_inv.weight_loader = self.weight_loader_scale_tp
         self.weight.weight_loader = self.weight_loader_with_quant
 
     def update_weight(self, weight: torch.Tensor, weight_scale_inv: torch.Tensor):
         """Update weight."""
-        base_weight_loader = self.weight._base_weight_loader
         super().update_weight(weight=weight)
-        self.weight._base_weight_loader = base_weight_loader
         weight_loader = self.weight_scale_inv.weight_loader
         weight_scale_inv = torch.nn.Parameter(weight_scale_inv, requires_grad=False)
         weight_scale_inv.weight_loader = weight_loader
@@ -150,10 +150,10 @@ class LinearWeightsBlockedF8(LinearWeights):
                                                         param.dtype,
                                                         self.block_size,
                                                         scale_fmt=self.scale_fmt)
-            self.weight._base_weight_loader(self.weight, quanted_weight, expert_id, shard_id)
+            self._base_weight_loader(self.weight, quanted_weight, expert_id, shard_id)
             self.weight_scale_inv.weight_loader(self.weight_scale_inv, scaling, expert_id, shard_id)
         else:
-            return self.weight._base_weight_loader(param, loaded_weight, expert_id, shard_id)
+            return self._base_weight_loader(param, loaded_weight, expert_id, shard_id)
 
 
 class FusedMoEBlockedF8(FusedMoEBase):

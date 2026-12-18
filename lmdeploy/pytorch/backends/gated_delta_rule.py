@@ -171,6 +171,8 @@ class GatedDeltaMetaBuildSpec(BuildSpec[GatedDeltaMetaImpl]):
     """Request construction of a gated-delta metadata operator."""
     indexed_state: bool = False
 
+    causal_kda: bool = False
+
 
 class GatedDeltaRuleImpl(ABC):
     """Gated Delta Rule implementation api."""

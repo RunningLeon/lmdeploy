@@ -37,6 +37,11 @@ from lmdeploy.pytorch.backends.gated_delta_rule import GatedDeltaReplayState, bu
 from lmdeploy.pytorch.configurations.glm5_next import is_glm5_kda_layer
 from lmdeploy.pytorch.consts import (
     GDN_REPLAY_CURSOR_CACHE_NAME,
+    GLM5_KDA_CAUSAL_ENTRY_STATE,
+    GLM5_KDA_CAUSAL_QKV_STATE,
+    GLM5_KDA_CAUSAL_GATE_STATE,
+    GLM5_KDA_CAUSAL_BETA_STATE,
+
     GLM5_KDA_CONV_STATE,
     GLM5_KDA_RECURRENT_STATE,
     GLM5_KPOOL_TAIL_K_STATE,
@@ -97,13 +102,50 @@ if TYPE_CHECKING:
 Glm5NextVisionRMSNorm = RMSNorm
 
 
+def _canonical_kpool_decode_capacity(max_kv_seqlen: int) -> int:
+    """Bound the logical-history workspace with a graph-keyed power-of-two bucket."""
+    return max(64, 1 << (max(1, max_kv_seqlen) - 1).bit_length())
+
+
+def _canonical_kpool_context_capacity(context: StepContext) -> int:
+    # A captured workspace must cover each replay. Use the already agreed
+    # DP bound so every EP rank also changes graph buckets together.
+    bound = context.max_kv_seqlen
+    if context.dp_meta is not None and context.dp_meta.max_kv_seqlen is not None:
+        bound = max(bound, context.dp_meta.max_kv_seqlen)
+    return _canonical_kpool_decode_capacity(bound)
+
+
+class Glm53CanonicalGatedNorm(nn.Module):
+    def __init__(self, hidden_size, eps, dtype=None, device=None):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(hidden_size, dtype=dtype, device=device), requires_grad=False)
+        self.eps = eps
+
+    def forward(self, x, gate):
+        from lmdeploy.pytorch.kernels.cuda.gated_rms_norm import gated_rms_norm
+        return gated_rms_norm(x, gate, self.weight, self.eps)
+
+
+class Glm53CanonicalLatentNorm(RMSNorm):
+    """Opt-in shared latent norm; preserves the checkpoint weight container."""
+
+    def forward(self, x: torch.Tensor, residual: torch.Tensor = None):
+        if residual is not None:
+            raise ValueError('Canonical latent norm does not accept a residual.')
+        from lmdeploy.pytorch.kernels.cuda.fixed_linear import canonical_rms_norm
+        return canonical_rms_norm(x, self.weight, self.eps)
+
+
 def _build_glm53_latent_norm(hidden_size: int, eps: float,
                              dtype: torch.dtype | None,
-                             device: torch.device | None) -> RMSNorm:
+                             device: torch.device | None,
+                             canonical: bool = False) -> RMSNorm:
     """Build the unquantized BF16 latent norm used by GLM sparse attention."""
     if dtype is None:
         dtype = torch.get_default_dtype()
-    return RMSNorm(hidden_size,
+    norm_type = Glm53CanonicalLatentNorm if canonical else RMSNorm
+    return norm_type(hidden_size,
                    eps,
                    quant_config=None,
                    dtype=dtype,
@@ -468,11 +510,18 @@ class Glm5NextMLP(DeepseekV2MLP):
                               precise_mul=True))
 
 
+class Glm53CanonicalRouterGemm(nn.Module):
+    def forward(self, hidden_states: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        from lmdeploy.pytorch.kernels.cuda.fixed_linear import fixed_linear
+        return fixed_linear(hidden_states.float(), weight.float())
+
+
 class Glm5NextNoauxTCRouter(nn.Module):
     """GLM noaux router using LMDeploy's existing Triton implementation."""
 
     def __init__(self, config: Any):
         super().__init__()
+        self.canonical = bool(getattr(config, 'moe_canonical', False))
         self.top_k = config.num_experts_per_tok
         self.num_experts = config.n_routed_experts
         self.n_group = config.n_group
@@ -509,6 +558,9 @@ class Glm5NextNoauxTCRouter(nn.Module):
         correction_bias: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return normalized weights and expert ids."""
+        if self.canonical:
+            from lmdeploy.pytorch.kernels.cuda.router import canonical_router
+            return canonical_router(router_logits, correction_bias, self.top_k, 2.5)
         from lmdeploy.pytorch.kernels.cuda.moe.route_noaux_tc import (
             fused_noaux_tc_routing,
         )
@@ -541,7 +593,13 @@ class Glm5NextMoE(DeepseekV2MoE):
 
     def __init__(self, config: Any, layer_idx: int, *args, mega_moe: Sm90MegaMoE | None = None, **kwargs):
         kwargs.setdefault('prefix', f'model.layers.{layer_idx}.mlp')
+        canonical = bool(getattr(config, 'moe_canonical', False))
+        if canonical:
+            self.router_routed_scaling_factor = 2.5
+            self.fused_moe_output_scale = 1.0
         super().__init__(config, layer_idx, *args, **kwargs)
+        if canonical:
+            self.gate.router_gemm = Glm53CanonicalRouterGemm()
         dist_config = get_dist_manager().current_config()
         if dist_config.ep > 1:
             # DeepEP already combines routed experts. Reduce only the TP
@@ -556,6 +614,36 @@ class Glm5NextMoE(DeepseekV2MoE):
         # order depends on message size (AR versus multi-token verification).
         self._fp32_tp_reduce = self._all_reduce and get_dist_manager().current_config().ep == 1
         self._all_reduce = False
+        from lmdeploy.pytorch.backends.cuda.moe.blocked_fp8 import (
+            CanonicalFusedMoEBlockedF8Impl, TritonFusedMoEBlockedF8Impl)
+        fp8_experts = isinstance(self.experts.impl, TritonFusedMoEBlockedF8Impl)
+        if canonical and fp8_experts:
+            group = self.experts.impl.ep_group if dist_config.ep > 1 else None
+            tp_group = None
+            if dist_config.ep == 1 and self.experts.tp > 1:
+                if dist_config.dp != 1:
+                    raise NotImplementedError('Canonical FP8 TP experts require replicated DP1 rows')
+                tp_group = self.experts.tp_group
+                self._fp32_tp_reduce = False
+                if self.shared_experts is not None:
+                    self.shared_experts.down_proj.all_reduce = True
+            self.experts.impl = CanonicalFusedMoEBlockedF8Impl(self.top_k, self.num_experts, group, tp_group)
+        if canonical and not fp8_experts and dist_config.ep > 1:
+            from lmdeploy.pytorch.backends.cuda.moe.default import CanonicalEPFusedMoEImpl, FusedMoEEPImpl
+            if type(self.experts.impl) is not FusedMoEEPImpl:
+                raise NotImplementedError('Canonical EP currently requires unquantized BF16 weights')
+            self.experts.impl = CanonicalEPFusedMoEImpl(
+                self.top_k, self.num_experts, self.experts.impl.ep_group)
+        if canonical and not fp8_experts and dist_config.ep == 1 and self.experts.tp > 1:
+            if dist_config.dp != 1:
+                raise NotImplementedError('Canonical TP experts require replicated DP1 token rows')
+            from lmdeploy.pytorch.backends.cuda.moe.default import CanonicalTPFusedMoEImpl, TritonFusedMoEImpl
+            if type(self.experts.impl) is not TritonFusedMoEImpl:
+                raise NotImplementedError('Canonical TP experts currently require unquantized BF16 weights')
+            self.experts.impl = CanonicalTPFusedMoEImpl(self.top_k, self.num_experts, self.experts.tp_group)
+            self._fp32_tp_reduce = False
+            if self.shared_experts is not None:
+                self.shared_experts.down_proj.all_reduce = True
         if self.gate.fake_eplb or self.gate.eplb_dispatch_info is not None:
             raise RuntimeError(
                 'The GLM-5.3 router does not permit fake '
@@ -812,6 +900,8 @@ class Glm5NextLinearAttention(nn.Module):
             dtype=dtype,
             device=device,
         )
+        if getattr(config, 'kda_causal_chunk', False):
+            self.o_norm = Glm53CanonicalGatedNorm(self.head_dim, config.rms_norm_eps, dtype, device)
         self.o_proj = build_o_proj(
             projection_size,
             self.hidden_size,
@@ -824,14 +914,15 @@ class Glm5NextLinearAttention(nn.Module):
         )
         if get_dist_manager().current_config().dp == 1:
             self.o_proj.tp_reduce_dtype = torch.float32
-        self.kda = Kda()
+        self.causal_kda = getattr(config, 'kda_causal_chunk', False)
+        self.kda = Kda(causal_chunk=self.causal_kda)
 
     def process_weights_after_loading(self):
         """Pack the local beta rows followed by the replicated gate rows."""
         from lmdeploy.pytorch.config import TPMode
 
         beta, gates = self.b_proj, self.fg_a_proj
-        if (self._deterministic or type(beta) is not BaseLinear or type(gates) is not MergedBaseLinear
+        if (self.causal_kda or self._deterministic or type(beta) is not BaseLinear or type(gates) is not MergedBaseLinear
                 or beta.tp_mode == TPMode.DP_TP or gates.tp_mode == TPMode.DP_TP
                 or not beta.weight.is_cuda or torch.version.cuda is None
                 or torch.cuda.get_device_capability(beta.weight.device)[0] != 9
@@ -864,7 +955,7 @@ class Glm5NextLinearAttention(nn.Module):
         if isinstance(past_key_value, GatedDeltaReplayState):
             conv_state, recurrent_state = None, past_key_value
         else:
-            conv_state, recurrent_state = past_key_value
+            conv_state, recurrent_state = past_key_value[:2]
         core_output = self.kda(
             mixed_qkv=mixed_qkv,
             raw_gate=raw_gate,
@@ -875,6 +966,7 @@ class Glm5NextLinearAttention(nn.Module):
             dt_bias=self.dt_bias,
             conv_state=conv_state,
             recurrent_state=recurrent_state,
+            partial_states=tuple(past_key_value[2:]) if self.causal_kda else None,
             metadata=kda_metadata,
             num_heads=self.local_num_heads,
             head_dim=self.head_dim,
@@ -908,14 +1000,15 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                          prefix=f'model.layers.{layer_idx}.self_attn')
         if get_dist_manager().current_config().dp == 1:
             self.o_proj.tp_reduce_dtype = torch.float32
+        self.canonical_mla = bool(getattr(config, 'mla_canonical', False))
         # DeepSeek keeps these latent-norm parameters in FP32.  GLM-5.3's
         # checkpoint and SGLang runtime keep them in the activation dtype;
         # rebuild only these two containers before weight loading.
         if self.q_lora_rank is not None:
             self.q_a_layernorm = _build_glm53_latent_norm(
-                config.q_lora_rank, config.rms_norm_eps, dtype, device)
+                config.q_lora_rank, config.rms_norm_eps, dtype, device, self.canonical_mla)
         self.kv_a_layernorm = _build_glm53_latent_norm(
-            config.kv_lora_rank, config.rms_norm_eps, dtype, device)
+            config.kv_lora_rank, config.rms_norm_eps, dtype, device, self.canonical_mla)
         self.index_topk = config.index_topk
         self.index_kpool = config.index_kpool
         try:
@@ -954,6 +1047,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         self.decode_attn_fwd = build_sparse_decode_impl(
             mla_index_topk=self.index_topk,
             mla_index_tail=self.index_kpool - 1,
+            disable_dense_prefill=self.canonical_mla,
             num_heads=dense_mla_impl.num_heads,
             head_size=dense_mla_impl.head_size,
             scale=dense_mla_impl.scale,
@@ -1009,6 +1103,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
             index_topk=config.index_topk,
             q_lora_rank=config.q_lora_rank,
             index_kpool=config.index_kpool,
+            canonical=bool(getattr(config, 'mla_canonical', False)),
             dtype=dtype,
             device=device,
         )
@@ -1061,7 +1156,8 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
             kpool_raw_decode_update_cuda(
                 key, score, *tail_state, state_ids, attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
                 attn_metadata.cu_seqlens_q, cache, attn_metadata.block_offsets,
-                self.indexer.index_kpool_compress_ape, self.index_kpool, self.indexer.scale_fmt is not None)
+                self.indexer.index_kpool_compress_ape, self.index_kpool, self.indexer.scale_fmt is not None,
+                compression_mode='extend' if self.canonical_mla else 'decode')
             return cache
         from lmdeploy.pytorch.kernels.cuda.kpool import read_raw_tail, write_raw_ring
         history = attn_metadata.kv_seqlens - attn_metadata.q_seqlens
@@ -1141,7 +1237,13 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
             head_gate = self.indexer.project_head_gate(hidden_states)[0]
             query_weight = (head_gate * query_scale.squeeze(-1)
                             * self.indexer.softmax_scale)
-            if attn_metadata.is_decoding:
+            if self.canonical_mla and attn_metadata.is_decoding:
+                # Native compact-page scoring and DeepGEMM prefill use different
+                # head-reduction/FMA trees. Reuse the prefill numerical primitive
+                # over only this step's logical pooled history, not the cache arena.
+                logical_indices = self._select_kpool_indices_prefill(
+                    query_fp8, query_weight, indexer_k_cache, attn_metadata, return_groups=True)
+            elif attn_metadata.is_decoding:
                 pooled_block_offsets = (kpool_metadata.block_table
                                         if kpool_metadata is not None else
                                         kpool_pooled_block_offsets(
@@ -1209,10 +1311,17 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
     ) -> torch.Tensor:
         """Select request-local pooled history for chunked prefill."""
         if query_fp8.is_cuda:
+            flat_capacity = attn_metadata.kv_flatten_size
+            if flat_capacity is None:
+                # Decode already carries a CPU-side sequence-length upper bound.
+                # No tensor.item()/D2H; valid causal ranges mask the padded tail.
+                context = get_step_ctx_manager().current_context()
+                flat_capacity = (_canonical_kpool_context_capacity(context)
+                                 * attn_metadata.kv_seqlens.numel())
             return kpool_select_prefill_cuda(
                 query_fp8, query_weight, indexer_k_cache,
                 attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
-                attn_metadata.block_offsets, attn_metadata.kv_flatten_size,
+                attn_metadata.block_offsets, flat_capacity,
                 self.index_kpool, self.index_topk, return_groups=return_groups, metadata=kpool_metadata)
         q_seqlens = attn_metadata.q_seqlens.tolist()
         kv_seqlens = attn_metadata.kv_seqlens.tolist()
@@ -1285,16 +1394,21 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         indexer_k_cache = self._update_kpool_cache(
             hidden_states, tail_state, state_ids, attn_metadata)
         if topk_indices_buffer is not None and skip_topk:
-            return (topk_indices_buffer.read(hidden_states.size(1), hidden_states.device)
-                    if return_indices else None)
-        if not return_indices and topk_indices_buffer is None:
-            return None
-        indices = self._select_kpool_indices(
-            hidden_states, q_lora, indexer_k_cache, attn_metadata, kpool_metadata)
-        if topk_indices_buffer is not None:
-            # MTP needs seed indices even for dense short prefill: subsequent
-            # draft steps reuse its last-token rows through the shared proposer.
-            indices = topk_indices_buffer.write(indices)
+            indices = (topk_indices_buffer.read(hidden_states.size(1), hidden_states.device)
+                       if return_indices else None)
+        else:
+            if not return_indices and topk_indices_buffer is None:
+                return None
+            indices = self._select_kpool_indices(
+                hidden_states, q_lora, indexer_k_cache, attn_metadata, kpool_metadata)
+            if topk_indices_buffer is not None:
+                # The shared predictor ABI stores logical topk+tail rows, not
+                # attention-kernel traversal padding. Canonicalize after either
+                # write or reuse so both paths retain the same arithmetic.
+                indices = topk_indices_buffer.write(indices)
+        if return_indices and indices is not None and self.canonical_mla:
+            from lmdeploy.pytorch.kernels.cuda.sparse_indices import canonical_sparse_indices
+            indices = canonical_sparse_indices(indices)
         return indices if return_indices else None
 
     def _absorbed_query(self, query: torch.Tensor,
@@ -1381,7 +1495,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         nope_size = self.kv_lora_rank
         kpool_tail_state = None if tail_k is None else (tail_k, tail_score)
         if not attn_metadata.is_decoding:
-            use_sparse = (envs.mla_disable_dense_prefill
+            use_sparse = (self.canonical_mla or envs.mla_disable_dense_prefill
                           or int(attn_metadata.max_kv_seqlen) > self.index_topk)
             logical_indices = self._kpool_indices(
                 hidden_states,
@@ -1503,7 +1617,8 @@ class Glm5NextDecoderLayer(nn.Module):
         self.hc_prepost = HcPrePost(config.hc_mult,
                                     config.hc_sinkhorn_iters,
                                     config.hc_eps,
-                                    avoid_gemv=True)
+                                    avoid_gemv=True,
+                                    canonical=getattr(config, 'mhc_canonical', False))
         mix_hc = (2 + config.hc_mult) * config.hc_mult
         hc_dim = config.hc_mult * config.hidden_size
         self.hc_attn_fn = nn.Parameter(torch.empty(mix_hc,
@@ -1611,7 +1726,8 @@ class Glm5NextModel(nn.Module):
         self.config = config
         spec_ctx = get_build_model_context().spec_model_ctx
         self.aux_hidden_state_layers = frozenset(spec_ctx.target_aux_hidden_state_layers)
-        self.gated_delta_meta_builder = GatedDeltaMetaBuilder()
+        self.gated_delta_meta_builder = GatedDeltaMetaBuilder(
+            causal_kda=getattr(config, 'kda_causal_chunk', False))
         self.embed_tokens = build_embedding(config.vocab_size,
                                             config.hidden_size,
                                             config.pad_token_id,
@@ -1628,11 +1744,9 @@ class Glm5NextModel(nn.Module):
             Glm5NextDecoderLayer(config, layer_idx, dtype=dtype, device=device, mega_moe=self.mega_moe)
             for layer_idx in range(config.num_hidden_layers)
         ])
-        self.norm = RMSNorm(config.hidden_size,
-                            config.rms_norm_eps,
-                            quant_config=None,
-                            dtype=dtype,
-                            device=device)
+        self.norm = _build_glm53_latent_norm(
+            config.hidden_size, config.rms_norm_eps, dtype, device,
+            canonical=bool(getattr(config, 'mhc_canonical', False)))
 
     def forward(
         self,
@@ -1742,12 +1856,15 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
                                       device=device)
         if self.config.tie_word_embeddings:
             self.lm_head.tie_weights(self.model.get_input_embeddings())
+        if getattr(self.config, 'linear_canonical', False):
+            from lmdeploy.pytorch.backends.default.canonical_linear import CanonicalLinearImpl, enable_canonical_linears
+            enable_canonical_linears(self.model, dtype)
+            self.lm_head.impl = CanonicalLinearImpl()
         self._load_buffers = {}
 
     @property
     def mega_moe(self):
         return self.model.mega_moe
-
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -1963,8 +2080,11 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
         return ({'kpool_all_fit': False}, {'kpool_all_fit': True})
 
     def get_cudagraph_extra_key(self, kpool_all_fit: bool = False, **kwargs) -> tuple:
-        # A replay cannot switch the captured index selection or TP collectives.
-        return (kpool_all_fit,)
+        # All-fit does not allocate a flattened history workspace.
+        key = (kpool_all_fit,)
+        if not kpool_all_fit and getattr(self.config, 'mla_canonical', False):
+            key += (_canonical_kpool_context_capacity(self.ctx_mgr.current_context()),)
+        return key
 
     def _kpool_all_fit(self, context: StepContext) -> bool:
         if not context.is_decoding or not context.input_ids.is_cuda:
@@ -1987,9 +2107,15 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
     ):
         named_states = context.named_state_caches
         replay_enabled = named_states is not None and GDN_REPLAY_CURSOR_CACHE_NAME in named_states
+        causal_kda = getattr(self.config, 'kda_causal_chunk', False)
+        if replay_enabled and causal_kda:
+            raise NotImplementedError('Canonical causal64 cannot consume ReplaySSM state')
+        recurrent_name = GLM5_KDA_CAUSAL_ENTRY_STATE if causal_kda else GLM5_KDA_RECURRENT_STATE
         required_states = (GLM5_KPOOL_TAIL_K_STATE, GLM5_KPOOL_TAIL_SCORE_STATE)
         if not replay_enabled:
-            required_states += (GLM5_KDA_CONV_STATE, GLM5_KDA_RECURRENT_STATE)
+            required_states += (GLM5_KDA_CONV_STATE, recurrent_name)
+        if causal_kda:
+            required_states += (GLM5_KDA_CAUSAL_QKV_STATE, GLM5_KDA_CAUSAL_GATE_STATE, GLM5_KDA_CAUSAL_BETA_STATE)
         if named_states is None:
             raise RuntimeError('GLM-5.3 requires named state caches.')
         missing = [name for name in required_states if name not in named_states]
@@ -2011,8 +2137,13 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
             ]
         else:
             kda_conv = named_states[GLM5_KDA_CONV_STATE].transpose(0, 1)
-            kda_recurrent = named_states[GLM5_KDA_RECURRENT_STATE].transpose(0, 1)
-            linear_caches = list(zip(kda_conv, kda_recurrent))
+            kda_recurrent = named_states[recurrent_name].transpose(0, 1)
+            if causal_kda:
+                partial = [named_states[name].transpose(0, 1) for name in
+                           (GLM5_KDA_CAUSAL_QKV_STATE, GLM5_KDA_CAUSAL_GATE_STATE, GLM5_KDA_CAUSAL_BETA_STATE)]
+                linear_caches = list(zip(kda_conv, kda_recurrent, *partial))
+            else:
+                linear_caches = list(zip(kda_conv, kda_recurrent))
         tail_k = named_states[GLM5_KPOOL_TAIL_K_STATE].transpose(0, 1)
         tail_score = named_states[
             GLM5_KPOOL_TAIL_SCORE_STATE].transpose(0, 1)
@@ -2293,11 +2424,21 @@ class Glm5NextMTPModel(GlmMoeDsaMTPModel):
         self.model = GlmMoeDsaMultiTokenPredictor(
             self.config, dtype=dtype, device=device,
             decoder_layer_cls=Glm5NextMTPDecoderLayer)
+        if getattr(self.config, 'linear_canonical', False):
+            from lmdeploy.pytorch.backends.default.canonical_linear import enable_canonical_linears
+            enable_canonical_linears(self.model, dtype)
         self.uses_dsa_topk_buffer = getattr(self.config, 'index_share_for_mtp_iteration', False)
         self.topk_indices_buffer = (
             DSATopKIndicesBuffer(self.config.index_topk + self.config.index_kpool - 1)
             if self.uses_dsa_topk_buffer else None)
         self._load_buffers = {}
+
+    def get_cudagraph_extra_key(self, **kwargs) -> tuple:
+        key = super().get_cudagraph_extra_key(**kwargs)
+        if getattr(self.config, 'mla_canonical', False):
+            context = self.ctx_mgr.current_context()
+            key += (_canonical_kpool_context_capacity(context),)
+        return key
 
     def prepare_inputs_for_generation(self, past_key_values, inputs_embeds=None,
                                       context=None):

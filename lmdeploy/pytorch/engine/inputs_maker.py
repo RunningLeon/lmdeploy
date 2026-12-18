@@ -736,6 +736,9 @@ class _ForwardInputsTask:
             sampling_inputs=sampling_inputs,
             stopping_criteria=stopping_criteria,
             return_logits=self._need_logits(),
+            # Logits are also needed internally by speculative verification.
+            # Decode retention follows request lifetime, not output tensor type.
+            retain_prefill=any(seq.sampling_param.max_new_tokens > 0 for seq in result.running),
             extra_inputs=result.extra_inputs,
             return_routed_experts=self._need_routed_experts(),
             return_ce_loss=self._need_ce_loss(),
@@ -1580,10 +1583,11 @@ class InputsMakerAsync:
 
         if is_decoding:
             self.running_seqs = running
-        else:
-            for seq in running:
-                if seq.sampling_param.max_new_tokens > 0:
-                    self.running_seqs.append(seq)
+        elif any(seq.sampling_param.max_new_tokens > 0 for seq in running):
+            # ModelAgent merges the whole mixed prefill batch. Keep identical
+            # row numbering until the next delta prunes finished scoring rows,
+            # just as it prunes a generation request that finishes at prefill.
+            self.running_seqs.extend(running)
 
     def preempt_invalid_decode_seqs(self):
         """Return decode sequences rejected during prefetch to waiting."""

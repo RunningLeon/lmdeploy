@@ -1032,6 +1032,10 @@ class BaseModelAgent:
             if inputs.is_chunk:
                 self._prev_chunk_last_logit = None if inputs.is_last_chunk else logits[-1:].clone()
 
+        if return_logits:
+            # Sampling processors (e.g. temperature) mutate their input. The
+            # singleton slice aliases the last row of raw scoring logits.
+            last_logits = last_logits.clone()
         (next_token_ids, logprobs, output_token_ids, extra_inputs) = await self.async_sampling_logits(
             last_logits, inputs, extra_inputs, sampling_inputs)
         with self._broadcast_next_token(next_token_ids, extra_inputs, enable=need_broadcast_next):
@@ -1163,6 +1167,7 @@ class BaseModelAgent:
         sampling_inputs: SamplingInputs = None,
         stopping_criteria: StoppingCriteria = None,
         return_logits: bool = False,
+        retain_prefill: bool = True,
         return_routed_experts: bool = False,
         return_ce_loss: bool = False,
         extra_inputs: ExtraInputs = None,
@@ -1418,7 +1423,7 @@ class BaseModelAgent:
                 self._prev_chunk_output = dict(model_metas=model_metas)
             else:
                 self._prev_chunk_output = output
-        elif self.cache_config.role != EngineRole.Prefill:
+        elif self.cache_config.role != EngineRole.Prefill and retain_prefill:
             self.step_inputs.merge_prefill(
                 inputs,
                 extra_inputs,

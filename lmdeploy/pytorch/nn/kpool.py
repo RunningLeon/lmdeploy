@@ -112,6 +112,7 @@ class KPoolIndexer(nn.Module):
         device: torch.device | str | None = None,
         prefix: str = '',
         key_norm: nn.Module | None = None,
+        canonical: bool = False,
     ) -> None:
         super().__init__()
         _validate_pool_geometry(index_kpool, index_topk)
@@ -120,6 +121,9 @@ class KPoolIndexer(nn.Module):
         if dtype is None:
             dtype = torch.bfloat16
 
+        self.canonical = canonical
+        if canonical and envs.glm53_kpool_bf16:
+            raise NotImplementedError('Canonical KPool currently requires the shared FP8 indexer domain')
         self.hidden_size = hidden_size
         self.n_heads = index_n_heads
         self.head_dim = index_head_dim
@@ -224,10 +228,16 @@ class KPoolIndexer(nn.Module):
         """Project and normalize one shared index key per token."""
         key = self.wk(hidden_states)
         # Match vLLM's FP32 LayerNorm followed by a cast to the activation dtype.
+        if self.canonical:
+            from lmdeploy.pytorch.kernels.cuda.kpool_alignment import index_key_norm
+            return index_key_norm(key, self.k_norm.weight, self.k_norm.bias, self.k_norm.eps)
         return self.k_norm(key.float()).to(key.dtype)
 
     def project_compress_score(self, hidden_states: Tensor) -> Tensor:
         """Return per-slot, per-dimension compression gates."""
+        if self.canonical:
+            from lmdeploy.pytorch.kernels.cuda.fixed_linear import fixed_linear
+            return fixed_linear(hidden_states, self.index_kpool_compress_gate.to(hidden_states.dtype))
         return F.linear(hidden_states, self.index_kpool_compress_gate)
 
     def project_head_gate(self, hidden_states: Tensor) -> Tensor:

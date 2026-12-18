@@ -256,14 +256,17 @@ def test_cancelled_scoring_response_drops_partial_accumulator(monkeypatch):
     SamplingParam(max_new_tokens=0, num_logprobs=0, logprob_start_len=0),
     SamplingParam(max_new_tokens=0, num_logprobs=0, logprob_start_len=0, return_routed_experts=True),
 ])
+@pytest.mark.parametrize('speculative', [False, True])
 def test_zero_token_prefill_finishes_without_committing_inert_token(
-        sampling_param):
-    strategy = ARSequenceStrategy()
+        sampling_param, speculative):
+    from lmdeploy.pytorch.strategies.ar_spec.sequence import ARSpecSequenceStrategy, SchedulerSequenceARSpec
+    strategy = ARSpecSequenceStrategy() if speculative else ARSequenceStrategy()
     session = SimpleNamespace(
         seq_meta=SequenceMeta(block_size=16, strategy=strategy),
         session_id=1,
     )
-    seq = SchedulerSequenceDefault(
+    sequence_cls = SchedulerSequenceARSpec if speculative else SchedulerSequenceDefault
+    seq = sequence_cls(
         seq_id=1,
         session=session,
         sampling_param=sampling_param,
@@ -275,9 +278,12 @@ def test_zero_token_prefill_finishes_without_committing_inert_token(
     routes = torch.arange(6).reshape(3, 1, 2)
     outputs = SimpleNamespace(
         next_token_ids=torch.tensor([99]),
+        extra_outputs=None,
+        stop_pos=torch.tensor([-1]),
         stopped=torch.tensor([True]),
         model_metas=[{'turn': 1}],
         all_routed_experts=routes,
+        ssm_state_access_id=None,
     )
     inputs = SimpleNamespace(seq_length=torch.tensor([3]),
                              is_decoding=False)

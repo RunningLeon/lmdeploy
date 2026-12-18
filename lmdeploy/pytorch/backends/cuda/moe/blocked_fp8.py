@@ -424,6 +424,46 @@ class TritonFusedMoEBlockedF8Impl(FusedMoEBlockedF8Impl):
         return output
 
 
+class CanonicalFusedMoEBlockedF8Impl(TritonFusedMoEBlockedF8Impl):
+    """FP8 expert compute with unmerged route packets and owner-side weighting."""
+
+    def __init__(self, top_k: int, num_experts: int, group=None, tp_group=None):
+        super().__init__(top_k, num_experts, out_dtype=torch.bfloat16, output_scale=1.0, fp32_acc=True)
+        self.group = group
+        self.tp_group = tp_group
+
+    def forward(self, hidden_states, topk_weights, topk_ids, gate_up_weights, gate_up_scale,
+                down_weights, down_scale, gate_up_bias=None, down_bias=None, expert_list=None, act_func=None):
+        if gate_up_bias is not None or down_bias is not None or act_func is None or self.scale_fmt is not None:
+            raise NotImplementedError('Canonical FP8 experts require explicit activation, no bias and FP32 scales')
+        from lmdeploy.pytorch.kernels.cuda.fp8_alignment import fp8_route_products
+        from lmdeploy.pytorch.kernels.cuda.moe.fused_moe import moe_reduce
+        if self.tp_group is not None:
+            from lmdeploy.pytorch.kernels.cuda.moe.canonical_tp import canonical_tp_fp8_moe
+            return canonical_tp_fp8_moe(hidden_states, gate_up_weights, gate_up_scale,
+                                         down_weights, down_scale, topk_weights, topk_ids, act_func, self.tp_group)
+        if self.group is not None:
+            from lmdeploy.pytorch.kernels.cuda.moe.canonical_ep import canonical_ep_moe
+            hidden_states, topk_weights, topk_ids, split_size = split_inputs_by_attn_tp(
+                hidden_states, topk_weights, topk_ids)
+            ctx = get_step_ctx_manager().current_context()
+            dp = ctx.dp_meta if ctx is not None else None
+            if dp is not None and dp.dp_is_decoding:
+                from lmdeploy.pytorch.kernels.cuda.moe.canonical_ep import canonical_ep_decode
+                capacity = max(hidden_states.size(0), max(dp.dp_token_counts))
+                output = canonical_ep_decode(hidden_states, gate_up_weights, down_weights, topk_weights,
+                                             topk_ids, act_func, self.group, capacity, gate_up_scale, down_scale)
+            else:
+                output = canonical_ep_moe(hidden_states, gate_up_weights, down_weights, topk_weights,
+                                          topk_ids, act_func, self.group, gate_up_scale, down_scale)
+            return gather_outputs_by_attn_tp(output, split_size)
+        rows = hidden_states.repeat_interleave(self.top_k, dim=0)
+        products = fp8_route_products(rows, topk_ids.flatten().long(), gate_up_weights,
+                                      gate_up_scale, down_weights, down_scale, act_func)
+        return moe_reduce(products.reshape(hidden_states.size(0), self.top_k, -1), topk_weights,
+                          fp32_acc=True, output_scale=1.0)
+
+
 class FusedDeepEpMoEBlockedF8Impl(TritonFusedMoEBlockedF8Impl):
 
     output_scale = 1.0

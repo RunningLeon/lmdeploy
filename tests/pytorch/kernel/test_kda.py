@@ -213,3 +213,197 @@ def test_replayssm_prefill_decode_partial_acceptance_and_continuation(monkeypatc
     if not relocate:
         for bank in banks:
             assert torch.count_nonzero(bank[2]) == 0
+import pytest
+import torch
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+
+
+def _byte_equal(actual, expected):
+    assert actual.dtype == expected.dtype and actual.shape == expected.shape
+    assert actual.numel() > 0 and torch.isfinite(actual).all() and torch.isfinite(expected).all()
+    assert torch.equal(actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))
+
+
+@pytest.mark.parametrize('heads,gate_scale', [(4, 0.01), (64, 5.0)])
+def test_causal_chunk_prefix_partition_and_head_invariance(heads, gate_scale):
+    from lmdeploy.pytorch.kernels.cuda.kda import chunk_kda_fwd
+
+    torch.manual_seed(182)
+    shape = (1, 129, heads, 128)
+    values = [torch.randn(shape, device='cuda', dtype=torch.bfloat16) for _ in range(3)]
+    values += [-gate_scale * torch.rand(shape, device='cuda'), torch.rand(shape[:-1], device='cuda')]
+    zero = torch.zeros(1, heads, 128, 128, device='cuda')
+    full = chunk_kda_fwd(*values, initial_state=zero, output_final_state=True)
+    repeated = chunk_kda_fwd(*values, initial_state=zero, output_final_state=True)
+    _byte_equal(full[0], repeated[0])
+    _byte_equal(full[1], repeated[1])
+    assert not torch.count_nonzero(zero)
+    state, outputs = zero, []
+    for start in (0, 64, 128):
+        block = [v[:, start:start + 64].contiguous() for v in values]
+        result = chunk_kda_fwd(*block, initial_state=state, output_final_state=True)
+        for length in (1, 2, 8, 17, 32, 63, 64):
+            if length > block[0].size(1):
+                continue
+            partial = chunk_kda_fwd(*(v[:, :length].contiguous() for v in block), initial_state=state)
+            _byte_equal(partial[0], full[0][:, start:start + length])
+        outputs.append(result[0])
+        state = result[1]
+    _byte_equal(torch.cat(outputs, dim=1), full[0])
+    _byte_equal(state, full[1])
+    slices = [chunk_kda_fwd(*(v[:, :, start:start + heads // 2].contiguous() for v in values))[0]
+              for start in (0, heads // 2)]
+    _byte_equal(torch.cat(slices, dim=2), full[0])
+
+
+def test_causal_chunk_packed_documents_and_reordering():
+    from lmdeploy.pytorch.kernels.cuda.kda import chunk_kda_fwd
+
+    torch.manual_seed(183)
+    docs = []
+    for length in (65, 17):
+        shape = (1, length, 4, 128)
+        values = [torch.randn(shape, device='cuda', dtype=torch.bfloat16) for _ in range(3)]
+        values += [-5 * torch.rand(shape, device='cuda'), torch.rand(shape[:-1], device='cuda')]
+        docs.append(values)
+    expected = [chunk_kda_fwd(*values, output_final_state=True) for values in docs]
+    for order in ((0, 1), (1, 0)):
+        lengths = [docs[index][0].size(1) for index in order]
+        packed = [torch.cat([docs[index][field] for index in order], dim=1) for field in range(5)]
+        cu = torch.tensor([0, lengths[0], sum(lengths)], device='cuda', dtype=torch.int32)
+        actual = chunk_kda_fwd(*packed, cu_seqlens=cu, output_final_state=True)
+        _byte_equal(actual[0], torch.cat([expected[index][0] for index in order], dim=1))
+        _byte_equal(actual[1], torch.cat([expected[index][1] for index in order], dim=0))
+
+
+def test_causal_chunk_fp32_entries_are_resumable():
+    from lmdeploy.pytorch.kernels.cuda.kda import chunk_kda_fwd
+    torch.manual_seed(191)
+    shape = (1, 129, 4, 128)
+    vals = [torch.randn(shape, device='cuda', dtype=torch.bfloat16) for _ in range(3)]
+    vals += [-5 * torch.rand(shape, device='cuda'), torch.rand(shape[:-1], device='cuda')]
+    ref = chunk_kda_fwd(*vals, output_final_state=True)
+    saved = chunk_kda_fwd(*vals, output_final_state=True, return_chunk_states=True)
+    _byte_equal(saved[0], ref[0])
+    _byte_equal(saved[1], ref[1])
+    assert saved[-1].dtype == torch.float32
+    state = torch.zeros(1, 4, 128, 128, device='cuda')
+    for i, start in enumerate((0, 64, 128)):
+        _byte_equal(saved[-1][:, i], state)
+        part = chunk_kda_fwd(*(v[:, start:start + 64].contiguous() for v in vals),
+                             initial_state=state, output_final_state=True)
+        state = part[1]
+    _byte_equal(state, saved[1])
+
+
+@pytest.mark.parametrize("layers", [1, 4])
+def test_causal_cache_mixed_phases_reorder_restore_and_reuse(layers):
+    from lmdeploy.pytorch.kernels.cuda.kda import chunk_kda_fwd
+    from lmdeploy.pytorch.kernels.cuda.kda_state import causal_kda_step, prepare_causal_kda_layout
+    torch.manual_seed(192)
+    heads, dim = 4, 128
+    docs = []
+    for _ in range(2):
+        shape = (1, 129, heads, dim)
+        vals = [torch.randn(shape, device='cuda', dtype=torch.bfloat16) for _ in range(3)]
+        vals += [-5 * torch.rand(shape, device='cuda'), torch.rand(shape[:-1], device='cuda')]
+        docs.append(vals)
+    expected = [chunk_kda_fwd(*vals, output_final_state=True, return_chunk_states=True) for vals in docs]
+    entry = torch.full((4, layers, heads, dim, dim), float('nan'), device='cuda')
+    qkv = torch.full((4, layers, 64, 3, heads, dim), float('nan'), device='cuda', dtype=torch.bfloat16)
+    gate = torch.full((4, layers, 64, heads, dim), float('nan'), device='cuda')
+    beta = torch.full((4, layers, 64, heads), float('nan'), device='cuda')
+    entry, qkv, gate, beta = [x[:, 0] for x in (entry, qkv, gate, beta)]
+    caches = (entry, qkv, gate, beta)
+    histories = [0, 0]
+    for step, lengths in enumerate(((17, 1), (47, 62), (1, 1), (63, 1), (1, 64))):
+        order = (1, 0) if step % 2 else (0, 1)
+        ids = torch.tensor([2 if i == 0 else 0 for i in order], device='cuda')
+        hist = torch.tensor([histories[i] for i in order], device='cuda')
+        lens = [lengths[i] for i in order]
+        cu = torch.tensor([0, lens[0], sum(lens)], device='cuda', dtype=torch.int32)
+        vals = [torch.cat([docs[i][f][:, histories[i]:histories[i]+lengths[i]] for i in order], dim=1)
+                for f in range(5)]
+        layout = prepare_causal_kda_layout(cu, hist, all(n == 1 for n in lens), max(lens))
+        before = [x.clone() for x in caches]
+        actual = causal_kda_step(*vals, *caches, ids, hist, layout)
+        ref = torch.cat([expected[i][0][:, histories[i]:histories[i]+lengths[i]] for i in order], dim=1)
+        _byte_equal(actual, ref)
+        after = [x.clone() for x in caches]
+        for x, old in zip(caches, before):
+            x.copy_(old)
+        repeated = causal_kda_step(*vals, *caches, ids, hist, layout)
+        _byte_equal(repeated, actual)
+        for x, saved in zip(caches, after):
+            # Inactive/unwritten storage can contain NaNs; compare its raw bytes.
+            assert torch.equal(x.view(torch.uint8), saved.view(torch.uint8))
+        histories = [histories[i] + lengths[i] for i in range(2)]
+    for i, sid in enumerate((2, 0)):
+        _byte_equal(entry[sid], expected[i][-1][0, 2])
+    assert torch.isnan(entry[1]).all() and torch.isnan(entry[3]).all()
+    # Abort and reuse a slot with a fresh history, without clearing old buffers.
+    ids, hist = torch.tensor([2], device='cuda'), torch.zeros(1, device='cuda', dtype=torch.long)
+    cu = torch.tensor([0, 17], device='cuda', dtype=torch.int32)
+    layout = prepare_causal_kda_layout(cu, hist, False, 17)
+    fresh = causal_kda_step(*(x[:, :17] for x in docs[1]), *caches, ids, hist, layout)
+    _byte_equal(fresh, expected[1][0][:, :17])
+
+
+def test_causal_conv_uses_rounded_fp32_master_after_update():
+    from types import SimpleNamespace
+    from fla.modules.conv.triton.ops import causal_conv1d_fwd
+    from lmdeploy.pytorch.backends.cuda.kda import CudaKdaImpl
+
+    torch.manual_seed(178)
+    x = torch.randn(1, 65, 384, device='cuda', dtype=torch.bfloat16)
+    master = torch.randn(384, 1, 4, device='cuda')
+    bias = torch.randn(384, device='cuda')
+    before = master.clone()
+    assert torch.count_nonzero(master != master.bfloat16().float()) > 0
+    state = torch.zeros(1, 384, 4, device='cuda', dtype=x.dtype)
+    cu = torch.tensor([0, 65], device='cuda', dtype=torch.int32)
+    meta = SimpleNamespace(valid_state=torch.tensor([True], device='cuda'),
+                           is_init=torch.tensor([True], device='cuda'),
+                           state_ids=torch.tensor([0], device='cuda'),
+                           is_decoding=False, cu_seqlens=cu)
+    actual = CudaKdaImpl(causal_chunk=True)._conv(x, master, bias, state, meta)
+    reference, _ = causal_conv1d_fwd(x=x, weight=master.squeeze(1).to(x.dtype), bias=bias.to(x.dtype),
+                                    residual=None, initial_state=None, output_final_state=False,
+                                    activation='silu', cu_seqlens=cu)
+    _byte_equal(actual, reference)
+    _byte_equal(master, before)
+    # The rounded operands also govern the single-token continuation path.
+    meta.is_init[:] = False
+    meta.is_decoding = True
+    extra = torch.randn(1, 1, 384, device='cuda', dtype=x.dtype)
+    next_out = CudaKdaImpl(causal_chunk=True)._conv(extra, master, bias, state, meta)
+    whole, _ = causal_conv1d_fwd(x=torch.cat((x, extra), 1), weight=master.squeeze(1).to(x.dtype),
+                               bias=bias.to(x.dtype), residual=None, initial_state=None,
+                               output_final_state=False, activation='silu',
+                               cu_seqlens=torch.tensor([0, 66], device='cuda', dtype=torch.int32))
+    _byte_equal(next_out, whole[:, -1:])
+
+
+@pytest.mark.parametrize('batch', [1, 3])
+def test_causal_conv_ordered_taps_real_rounding_boundary(batch):
+    from types import SimpleNamespace
+    from fla.modules.conv.triton.ops import causal_conv1d_fwd, causal_conv1d_update
+    from lmdeploy.pytorch.backends.cuda.kda import CudaKdaImpl
+
+    # Minimized actual GLM53 L1/channel17260/query2058 first difference.
+    x = torch.tensor([.10205078125, .201171875, .31640625, .38671875],
+                     device='cuda', dtype=torch.bfloat16).view(1, 4, 1).expand(batch, 4, 1).contiguous()
+    weight = torch.tensor([[-4.6253204345703125e-05, .005859375, .03515625, -.0283203125]],
+                          device='cuda', dtype=torch.bfloat16)
+    reference, _ = causal_conv1d_fwd(x=x, weight=weight, bias=None, residual=None, activation='silu')
+    _, state = causal_conv1d_fwd(x=x[:, :3].contiguous(), weight=weight, bias=None, residual=None,
+                                activation='silu', output_final_state=True)
+    tree, _ = causal_conv1d_update(x=x[:, 3:].contiguous(), cache=state.clone(), weight=weight,
+                                   activation='silu')
+    assert torch.count_nonzero(tree != reference[:, 3:]) == batch
+    meta = SimpleNamespace(valid_state=torch.ones(batch, dtype=torch.bool, device='cuda'),
+                           is_init=torch.zeros(batch, dtype=torch.bool, device='cuda'),
+                           state_ids=torch.arange(batch, device='cuda'), is_decoding=True)
+    actual = CudaKdaImpl(causal_chunk=True)._conv(x[:, 3:].reshape(1, batch, 1), weight.float(), None, state, meta)
+    _byte_equal(actual.reshape(batch, 1, 1), reference[:, 3:])

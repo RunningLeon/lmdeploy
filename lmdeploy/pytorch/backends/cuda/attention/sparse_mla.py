@@ -127,10 +127,11 @@ class FlashMLASparseImpl(FlashMLAImpl):
     _MLA_INDEX_ALIGNMENT = 128
     _BF16_CACHE_INDEX_STRIDE = 64
 
-    def __init__(self, mla_index_topk: int, mla_index_tail: int = 0, **kwargs):
+    def __init__(self, mla_index_topk: int, mla_index_tail: int = 0, disable_dense_prefill: bool = False, **kwargs):
         super().__init__(**kwargs)
         self.mla_index_topk = mla_index_topk
         self.mla_index_tail = mla_index_tail
+        self.disable_dense_prefill = disable_dense_prefill
         self.flash_mla_sparse_fwd = None
         self.index_mapper = FlashMLAIndexMapper.build()
 
@@ -388,7 +389,8 @@ class FlashMLASparseImpl(FlashMLAImpl):
                          v_scales_zeros: torch.Tensor = None,
                          current_key: torch.Tensor = None) -> torch.Tensor:
         """Forward pass for sparse MLA prefill."""
-        if not envs.mla_disable_dense_prefill and attn_metadata.max_kv_seqlen <= self.mla_index_topk:
+        if (not self.disable_dense_prefill and not envs.mla_disable_dense_prefill
+                and attn_metadata.max_kv_seqlen <= self.mla_index_topk):
             # Top-k contains every valid key, so dense attention is equivalent
             # and avoids sparse index mapping and kernel overhead.
             return super()._forward_prefill(query,

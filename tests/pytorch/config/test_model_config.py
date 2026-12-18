@@ -403,3 +403,43 @@ def test_glm5_next_rejects_unknown_attention_type():
     config.text_config.layer_types[-1] = 'unknown_attention'
     with pytest.raises(ValueError, match='unknown_attention'):
         _resolve_glm5_linear_config(config.text_config)
+
+
+@pytest.mark.parametrize('canonical', [False, True])
+@pytest.mark.parametrize('num_spec_tokens', [0, 3])
+def test_causal_kda_policy_owns_complete_legacy_state(monkeypatch, canonical, num_spec_tokens):
+    from lmdeploy.hf_configs.configuration_glm5_next import Glm5NextConfig
+    from lmdeploy.pytorch.configurations.glm5_next import Glm5NextModelConfigBuilder
+    from lmdeploy.pytorch.consts import (GLM5_KDA_CAUSAL_ENTRY_STATE, GLM5_KDA_CAUSAL_QKV_STATE,
+                                        GLM5_KDA_CAUSAL_GATE_STATE, GLM5_KDA_CAUSAL_BETA_STATE,
+                                        GLM5_KDA_CONV_STATE, GLM5_KDA_RECURRENT_STATE)
+
+    monkeypatch.setattr('lmdeploy.pytorch.configurations.deepseek_v2.flash_mla_available', lambda: True)
+    hf = Glm5NextConfig()
+    hf.kda_causal_chunk = canonical
+    cfg = Glm5NextModelConfigBuilder.build(hf, device_type='cuda', num_spec_tokens=num_spec_tokens)
+    assert cfg.state_cache_is_indexed is (not canonical)
+    specs = {spec.name: spec for spec in cfg.state_cache_specs}
+    extra = {GLM5_KDA_CAUSAL_ENTRY_STATE, GLM5_KDA_CAUSAL_QKV_STATE,
+             GLM5_KDA_CAUSAL_GATE_STATE, GLM5_KDA_CAUSAL_BETA_STATE}
+    if canonical:
+        assert extra <= specs.keys()
+        assert GLM5_KDA_RECURRENT_STATE not in specs
+        assert specs[GLM5_KDA_CONV_STATE].shape[-1] == hf.text_config.linear_attn_config['short_conv_kernel_size'] + num_spec_tokens
+        assert specs[GLM5_KDA_CAUSAL_QKV_STATE].shape[-4:-2] == (64, 3)
+        for name in extra:
+            assert specs[name].prefix_checkpoint
+    else:
+        assert not extra & specs.keys()
+        assert GLM5_KDA_RECURRENT_STATE in specs
+
+
+def test_causal_kda_rejects_replayssm_ownership(monkeypatch):
+    from lmdeploy.hf_configs.configuration_glm5_next import Glm5NextConfig
+    from lmdeploy.pytorch.configurations.glm5_next import Glm5NextModelConfigBuilder
+
+    monkeypatch.setattr('lmdeploy.pytorch.configurations.deepseek_v2.flash_mla_available', lambda: True)
+    hf = Glm5NextConfig()
+    hf.kda_causal_chunk = True
+    with pytest.raises(NotImplementedError, match='ReplaySSM'):
+        Glm5NextModelConfigBuilder.build(hf, enable_replayssm=True)

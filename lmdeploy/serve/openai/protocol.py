@@ -615,6 +615,8 @@ class DestroyWeightsUpdateGroupRequest(BaseModel):
 
 # /generate input
 class GenerateReqInput(BaseModel):
+    random_seed: int | None = Field(default=None, ge=0, le=2**64 - 1)
+    min_new_tokens: int | None = Field(default=None, ge=0)
     session_id: int | None = -1
     prompt: str | None = None
     input_ids: list[int] | None = None

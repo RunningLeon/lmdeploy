@@ -258,6 +258,18 @@ class ARSpecSequenceStrategy(ARSequenceStrategy):
             model_meta = model_metas[idx]
             if msg.status != MessageStatus.RUNNING:
                 continue
+            if update_mode == UpdateTokenMode.PREFILL and msg.sampling_param.max_new_tokens == 0:
+                # Scoring-only forwards intentionally do not run the proposer.
+                # Commit the consumed prompt without a placeholder output token
+                # or a nonexistent draft, just as ordinary AR does.
+                msg.update_token_ids(np.empty((0,), dtype=np.int64),
+                                     draft_token_ids=np.empty((0,), dtype=np.int64),
+                                     model_meta=model_meta,
+                                     mode=UpdateTokenMode.PREFILL,
+                                     routed_experts=routed_experts,
+                                     stop_pos=0)
+                msg.finish()
+                continue
             cur_draft_tokens = draft_token_ids[idx]
             if compact and is_decoding and 0 <= stop_pos[idx] < np.count_nonzero(token >= 0) - 1:
                 # The worker cursor advanced beyond the history retained by the host.

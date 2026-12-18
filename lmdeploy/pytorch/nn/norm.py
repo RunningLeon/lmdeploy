@@ -127,6 +127,7 @@ class RMSNorm(nn.Module):
             self.weight.weight_loader = self.weight_loader
         self.tp = tp
         self.offset_weight = offset_weight
+        self.canonical_offset_norm = False
         self.align = align
         self.eps = eps
         self._all_reduce_group = None
@@ -175,6 +176,12 @@ class RMSNorm(nn.Module):
                 if output is not None:
                     return output
             self._all_reduce_group.all_reduce_(x)
+        if self.canonical_offset_norm:
+            from lmdeploy.pytorch.kernels.cuda.fixed_linear import canonical_rms_norm
+            if residual is None:
+                return canonical_rms_norm(x, self.weight, self.eps)
+            residual = x + residual
+            return canonical_rms_norm(residual, self.weight, self.eps), residual
         return self.impl.forward(x, self.weight, residual)
 
 

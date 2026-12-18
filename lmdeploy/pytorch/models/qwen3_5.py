@@ -406,6 +406,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.layer_idx = layer_idx
         self.activation = config.hidden_act
         self.layer_norm_epsilon = config.rms_norm_eps
+        self.canonical_silu_norm = getattr(config, 'canonical_silu_norm', False)
+        self.canonical_packed_conv = getattr(config, 'canonical_packed_conv', False)
+        self.canonical_conv_sm90 = getattr(config, 'canonical_conv_sm90', False)
+        if self.canonical_conv_sm90 and not self.canonical_packed_conv:
+            raise ValueError('SM90 convolution requires the canonical GDN convolution contract')
+        if self.canonical_conv_sm90 and torch.cuda.get_device_capability() != (9, 0):
+            raise ValueError('Qwen SM90 convolution is only qualified on capability 9.0')
         quantization_config = getattr(config, 'quantization_config', None)
 
         # QKV
@@ -460,7 +467,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.norm = RMSNormGated(self.head_v_dim,
                                  eps=self.layer_norm_epsilon,
                                  activation=self.activation,
-                                 dtype=dtype,
+                                 dtype=torch.float32 if getattr(config, 'fp32_gated_norm', False) else dtype,
                                  device=device)
         self.out_proj = build_o_proj(self.value_dim,
                                      self.hidden_size,
@@ -482,6 +489,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and self.gated_delta.use_qk_l2norm_in_kernel and self.conv_kernel_size == 4
             and self.head_k_dim == self.head_v_dim
             and self.conv1d.bias is None and self.conv1d.causal_conv1d_func.activation == 'silu')
+
+    @torch.no_grad()
+    def process_weights_after_loading(self):
+        # A graph may already reference this allocation. Refresh its contents,
+        # not its pointer, after both the initial load and every live update.
+        decay = -self.A_log.float().exp()
+        if self.A_log_exp is None:
+            self.A_log_exp = decay
+        else:
+            self.A_log_exp.copy_(decay)
 
     def get_A_log_exp(self):
         if self.A_log_exp is None:
@@ -593,7 +610,15 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
         else:
             mixed_qkv = projected_states_qkv
-            mixed_qkv = self.conv1d(mixed_qkv, conv_state, gated_delta_meta)
+            if self.canonical_packed_conv and gated_delta_meta.is_decoding:
+                if self.canonical_conv_sm90:
+                    from lmdeploy.pytorch.kernels.cuda.qwen_conv_sm90 import fused_decode_conv as conv_decode
+                else:
+                    from lmdeploy.pytorch.kernels.cuda.qwen_packed_conv import packed_decode_conv as conv_decode
+                mixed_qkv = conv_decode(mixed_qkv, self.conv1d.weight, self.conv1d.bias,
+                                               conv_state, gated_delta_meta)
+            else:
+                mixed_qkv = self.conv1d(mixed_qkv, conv_state, gated_delta_meta)
 
             tp = (self.key_dim * 2 + self.value_dim) // mixed_qkv.size(-1)
             query, key, value = torch.split(
@@ -609,23 +634,46 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             key = key.unflatten(-1, (-1, self.head_k_dim))
             value = value.unflatten(-1, (-1, self.head_v_dim))
 
-            core_attn_out = self.gated_delta(
-                query,
-                key,
-                value,
-                b=b,
-                a=a,
-                dt_bias=self.dt_bias,
-                a_log_exp=self.get_A_log_exp(),
-                recurrent_state=recurrent_state,
-                gated_delta_meta=gated_delta_meta,
-                kv_ratio=self.kv_ratio,
-            )
+            if getattr(gated_delta_meta, 'causal_layout', None) is not None:
+                from lmdeploy.pytorch.kernels.cuda.gated_delta_preprocess import gated_delta_preprocess
+                from lmdeploy.pytorch.kernels.cuda.kda_state import causal_gdn_step
+
+                nq, nk, beta, gate = gated_delta_preprocess(
+                    query, key, b, a, self.dt_bias, self.get_A_log_exp(), self.kv_ratio,
+                    apply_qk_l2norm=True, repeat_kv=True)
+                if gated_delta_meta.num_spec_tokens:
+                    from lmdeploy.pytorch.kernels.cuda.kda_state import causal_gdn_ring_step
+                    core_attn_out = causal_gdn_ring_step(
+                        nq, nk, value, gate, beta, past_key_value[1:], gated_delta_meta.origin_state_ids,
+                        gated_delta_meta.causal_history,
+                        None if gated_delta_meta.is_decoding else gated_delta_meta.causal_layout)
+                else:
+                    core_attn_out = causal_gdn_step(
+                        nq, nk, value, gate, beta, past_key_value[1:], gated_delta_meta.origin_state_ids,
+                        gated_delta_meta.causal_history, gated_delta_meta.causal_layout)
+            else:
+                core_attn_out = self.gated_delta(
+                    query,
+                    key,
+                    value,
+                    b=b,
+                    a=a,
+                    dt_bias=self.dt_bias,
+                    a_log_exp=self.get_A_log_exp(),
+                    recurrent_state=recurrent_state,
+                    gated_delta_meta=gated_delta_meta,
+                    kv_ratio=self.kv_ratio,
+                )
 
         z_shape_og = z.shape
         core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
         z = z.reshape(-1, z.shape[-1])
-        core_attn_out = self.norm(core_attn_out, z)
+        if self.canonical_silu_norm:
+            from lmdeploy.pytorch.kernels.cuda.gated_rms_norm import silu_gated_rms_norm
+
+            core_attn_out = silu_gated_rms_norm(core_attn_out, z, self.norm.weight, self.layer_norm_epsilon)
+        else:
+            core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = core_attn_out.reshape(core_attn_out.shape[0], core_attn_out.shape[1], -1)
 
@@ -1182,7 +1230,8 @@ class Qwen3_5ForConditionalGeneration(nn.Module, DeployModelMixinV1, PiecewiseCu
             state_caches = list(zip(context.state_caches[:n], context.state_caches[n:]))
         else:
             state_caches = list(cache.transpose(0, 1) for cache in context.state_caches)
-            state_caches = list(zip(state_caches[0], state_caches[1]))
+            state_caches = (list(zip(*state_caches, strict=True)) if getattr(self.config, 'canonical_gdn_chunk', False)
+                            else list(zip(state_caches[0], state_caches[1])))
         past_key_values = list(past_key_values)
         new_past_key_values = []
         for layer_type in self.config.text_config.layer_types:

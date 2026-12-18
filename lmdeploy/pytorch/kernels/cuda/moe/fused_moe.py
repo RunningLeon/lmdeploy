@@ -489,6 +489,8 @@ def fused_moe_compact_kernel(
     num_local_experts: tl.constexpr,
     reindex_a: tl.constexpr,
     reindex_c: tl.constexpr,
+    Initial=None,
+    HAS_INITIAL: tl.constexpr = False,
 ):
     """Compact routed-block MoE GEMM."""
     block_id = tl.program_id(0)
@@ -518,7 +520,12 @@ def fused_moe_compact_kernel(
     exp_off = stride_be * local_exp.to(tl.int64)
     b_ptrs = B + exp_off + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
 
-    accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    if HAS_INITIAL:
+        initial_rows = sid if reindex_c else offs_sid
+        accumulator = tl.load(Initial + stride_cm * initial_rows[:, None] + stride_cn * offs_bn[None, :],
+                              mask=mask_sid[:, None], other=0).to(tl.float32)
+    else:
+        accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
     for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
         a = tl.load(a_ptrs, mask=mask_sid[:, None] & (offs_k[None, :] < K - k * BLOCK_SIZE_K), other=0.0)
@@ -532,7 +539,9 @@ def fused_moe_compact_kernel(
         bias_val = tl.load(bias_ptrs).to(accumulator.dtype)
         accumulator += bias_val[None, :]
 
-    c = accumulator.to(A.dtype.element_ty)
+    # FP32 output carries an unrounded accumulator to the next K owner.
+    # Ordinary callers retain their existing BF16/FP16 destination contract.
+    c = accumulator.to(C.dtype.element_ty)
 
     if reindex_c:
         offs_cm = sid
@@ -561,6 +570,7 @@ def fused_moe_compact_kernel_launcher(
     block_k: int = 64,
     num_warps: int = 4,
     num_stages: int = 3,
+    initial: torch.Tensor | None = None,
 ):
     """Launch compact routed-block MoE kernel."""
     E, N, K = B.shape
@@ -602,6 +612,8 @@ def fused_moe_compact_kernel_launcher(
         BLOCK_SIZE_K=block_k,
         num_warps=num_warps,
         num_stages=num_stages,
+        Initial=initial,
+        HAS_INITIAL=initial is not None,
     )
 
 

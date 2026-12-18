@@ -570,7 +570,9 @@ class HistoryLogits(_HistoryDataBase):
             return None
 
         logits_np = self.get_real()
-        return torch.frombuffer(logits_np, dtype=self._torch_dtype).view(logits_np.shape)
+        # Storage uses int16 bit containers, not logical vocabulary columns.
+        # FP32/FP64 logits occupy two/four containers per vocabulary entry.
+        return torch.from_numpy(logits_np).view(self._torch_dtype)
 
     def clone(self):
         """clone."""
@@ -990,6 +992,10 @@ class SchedulerSequence:
     def get_prefix_cache_max_candidate_step(self):
         """Get the exclusive raw prefix-reuse limit before safety rewinds."""
         max_step = self.num_valid_ids - 1
+        if self.return_logits:
+            # KV/state checkpoints do not contain logits for skipped rows.
+            # Preserve every requested current-prompt row for raw scoring.
+            max_step = min(max_step, self.input_start_pos)
         logprob_start = self.logprob_start_pos
         if logprob_start >= 0:
             max_step = min(max_step, logprob_start)

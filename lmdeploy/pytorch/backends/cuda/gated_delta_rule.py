@@ -116,8 +116,11 @@ class CudaGatedDeltaMetaImpl(GatedDeltaMetaImpl):
     """Build explicit gated-delta metadata, eagerly during piecewise
     prefill."""
 
-    def __init__(self, indexed_state: bool = False) -> None:
+    def __init__(self, indexed_state: bool = False, *, causal_kda: bool = False) -> None:
         self.indexed_state = indexed_state
+        self.causal_kda = causal_kda
+        if indexed_state and causal_kda:
+            raise NotImplementedError("Canonical causal64 requires legacy state banks, not compact indexed state")
         self._piecewise_forward: Callable[..., GatedDeltaMeta] | None = None
         register_piecewise_graph_impl(self)
 
@@ -129,7 +132,14 @@ class CudaGatedDeltaMetaImpl(GatedDeltaMetaImpl):
         attn_metadata: Any,
     ) -> GatedDeltaMeta:
         if not self.indexed_state:
-            return GatedDeltaMeta(num_tokens, conv_kernel_size, state_ids, attn_metadata)
+            metadata = GatedDeltaMeta(num_tokens, conv_kernel_size, state_ids, attn_metadata)
+            if self.causal_kda:
+                from lmdeploy.pytorch.kernels.cuda.kda_state import prepare_causal_kda_layout
+                metadata.causal_history = (attn_metadata.kv_seqlens - attn_metadata.q_seqlens).long()
+                max_source = get_step_ctx_manager().current_context().max_q_seqlen or num_tokens
+                metadata.causal_layout = prepare_causal_kda_layout(
+                    metadata.cu_seqlens, metadata.causal_history, metadata.is_decoding, max_source)
+            return metadata
         context = get_step_ctx_manager().current_context()
         if context.ssm_state_meta.runtime_is_auxiliary:
             return CudaReplayGatedDeltaMeta(num_tokens, conv_kernel_size, state_ids, attn_metadata, context)

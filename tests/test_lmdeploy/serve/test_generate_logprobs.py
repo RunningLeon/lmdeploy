@@ -367,3 +367,23 @@ def test_generate_nonempty_input_logprobs_stream():
     assert body.count('"routed_experts":[[[0,1]],[[2,3]]]') == 1
     assert body.count('\ndata: ') == 1
     assert body.endswith('data: [DONE]\n\n')
+
+
+@pytest.mark.parametrize('seed', [None, 0, 73, 2**64 - 1])
+def test_generate_preserves_request_seed_and_server_default(seed):
+    class Engine(_DecodeEngine):
+        async def preprocess(self, **kwargs):
+            cfg = kwargs['gen_config']
+            assert cfg.random_seed == (91 if seed is None else seed)
+            assert cfg.min_new_tokens == 1
+            assert cfg.stop_words == ['stop']
+            return await super().preprocess(**kwargs)
+
+    engine = Engine()
+    ctx = _ServerContext(engine.backend_config, async_engine=engine)
+    ctx.default_gen_config = {'random_seed': 91}
+    request = GenerateReqInput(input_ids=[1, 2], random_seed=seed,
+                               stop=['stop'], min_new_tokens=1,
+                               return_routed_experts=True,
+                               return_logprob=True, max_tokens=2)
+    asyncio.run(_make_generate(ctx)(request, raw_request=_RawRequest()))
