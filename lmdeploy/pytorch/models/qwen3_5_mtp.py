@@ -15,6 +15,7 @@ from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 from .patch import add_prefix, get_build_model_context
 from .qwen3_5 import Qwen3_5Attention, Qwen3_5DecoderLayer, Qwen3_5MLP
 from .qwen3_5_moe import Qwen3_5MoeSparseMoeBlock
+from .qwen_checkpoint import MTP_PREFIX, draft_schema, normalize_predictor_input
 from .utils.cudagraph import CudaGraphMeta, CudaGraphMixin
 
 
@@ -174,9 +175,11 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
 class Qwen3_5MTPModel(nn.Module, CudaGraphMixin):
     """ModelForCausalLM."""
 
+    get_checkpoint_weight_schema = draft_schema
+
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         """Skip target weights when streaming the bundled MTP draft."""
-        return not name.startswith('mtp.')
+        return not name.startswith(MTP_PREFIX)
 
     packed_modules_mapping = {
         'qkv_proj': [
@@ -347,22 +350,18 @@ class Qwen3_5MTPModel(nn.Module, CudaGraphMixin):
                 w2 = loaded_weight[expert_id]
                 load_weight(param, w2, expert_id=expert_id, shard_id='down')
 
+    def refit_input_name(self, name):
+        return normalize_predictor_input(name, self.enable_sci_mtp)
+
     def _rename_interns2_preview(self, name: str, suffixs: list[str]) -> tuple[str, bool]:
         """Rename the weight name of interns2 preview model."""
-        skip = False
-        if self.enable_sci_mtp:
-            if name.startswith('mtp.sci.'):
-                name = name.replace('mtp.sci.', 'mtp.')
-            else:
-                skip = True
-        else:
-            if name.startswith('mtp.sci.'):
-                skip = True
-            else:
-                name = name.replace('mtp.normal.', 'mtp.')
+        canonical = self.refit_input_name(name)
+        if canonical is None:
+            return name, True
+        name = canonical
         if any(suffix in name for suffix in suffixs):
             name = name.replace('mtp.layers.0.', 'mtp.')
-        return name, skip
+        return name, False
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         """Load weights."""

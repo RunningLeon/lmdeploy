@@ -278,3 +278,24 @@ def test_fp8_moe_only_scope_survives_mtp_draft_config(monkeypatch):
     assert main_model_config.quant_config.quant_method == 'fp8'
     assert specdecode_config.model_config.quant_config.fp8_quant_scope == 'moe_only'
     assert main_model_config.quant_config.fp8_quant_scope == 'moe_only'
+
+
+@pytest.mark.parametrize('placement', ['online', 'top', 'text'])
+def test_refit_source_quantization_survives_runtime_override(monkeypatch, placement):
+    from lmdeploy.pytorch.models.checkpoint_schema import checkpoint_quantization
+
+    native = dict(quant_method='fp8', fmt='e4m3', weight_block_size=[128, 128])
+
+    def factory():
+        hf = _qwen35_moe_config_factory()()
+        if placement != 'online':
+            owner = hf.text_config if placement == 'text' else hf
+            owner.quantization_config = dict(native)
+        return hf
+
+    _patch_config_builder(monkeypatch, factory)
+    override = {'quantization_config': {'weight_block_size': [64, 64]}}
+    if placement == 'text':
+        override = {'text_config': override}
+    cfg = ModelConfig.from_pretrained('fake-model', model_format='fp8', hf_overrides=override)
+    assert checkpoint_quantization(cfg.hf_config) == ({} if placement == 'online' else native)

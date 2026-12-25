@@ -79,36 +79,36 @@ class BaseSpecModelAgent:
             raise ValueError(f'{self.method} not found in {SPEC_PROPOSERS.module_dict.keys()}')
         return proposer_cls.proposal_method
 
-    def split_updated_weights(self, weights: list[tuple[str, torch.Tensor]]):
-        """Route HF-named update tensors before model-specific renaming."""
+    def _checkpoint_router(self):
         if not self.is_enabled():
-            return weights, []
-
-        method = self.method
-        if method == 'qwen3_5_mtp':
-            draft_prefixes = ('mtp.', )
-        elif method == 'deepseek_mtp':
-            # DeepSeek/GLM store physical MTP layers after the main stack, not
-            # under mtp.*. Use the language config: ModelConfig.num_layers is
-            # only the number of draft layers. This config also exists on
-            # follower ranks that have no local proposer/model.
-            config = getattr(self.model_config, 'llm_config', None)
-            if config is None:
-                config = self.model_config.hf_config
-            start = config.num_hidden_layers
-            count = getattr(config, 'num_nextn_predict_layers', 1)
-            # GLM-5.3 checkpoints wrap the language model in a multimodal model.
-            draft_prefixes = tuple(f'{prefix}{idx}.'
-                                   for prefix in ('model.layers.', 'model.language_model.layers.')
-                                   for idx in range(start, start + count))
+            return None
+        if self.method == 'qwen3_5_mtp':
+            from ..models.qwen_checkpoint import predictor_prefixes
+        elif self.method == 'deepseek_mtp':
+            from ..models.deepseek_checkpoint import predictor_prefixes
         else:
-            return weights, []
+            return None
+        return predictor_prefixes
 
+    def refits_draft(self):
+        return self._checkpoint_router() is not None
+
+    def split_updated_weights(self, weights):
+        """Route model-declared predictor names, even on proposer-less
+        followers."""
+        router = self._checkpoint_router()
+        if router is None:
+            return weights, []
+        config = getattr(self.model_config, 'llm_config', None) or self.model_config.hf_config
+        draft_prefixes = router(getattr(config, 'text_config', config))
         main, draft = [], []
         for name, weight in weights:
             destination = draft if name.startswith(draft_prefixes) else main
             destination.append((name, weight))
         return main, draft
+
+    def retire_for_sleep(self):
+        """Follower: no local draft graphs or KV to retire."""
 
     def build_model_context(self) -> SpecModelBuildContext:
         """Build speculative metadata consumed during model construction."""
@@ -138,7 +138,7 @@ class BaseSpecModelAgent:
         """Build graph runner."""
         pass
 
-    def build_cache_engine(self, cache_stream: torch.cuda.Stream):
+    def build_cache_engine(self, cache_stream: torch.cuda.Stream, *, gpu_allocation_context=None):
         """Build cache engine."""
         pass
 

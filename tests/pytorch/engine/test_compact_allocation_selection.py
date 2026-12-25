@@ -99,6 +99,7 @@ def test_worker_retains_exact_plan_for_sizing_real_allocation_and_dummy(
     assert cache.num_state_caches == 4  # max_batches+2 unchanged
     assert cache.compact_state_capacity.request_capacity == 3
     agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent._init_weight_sync()
     agent.pd_runtime = None
     agent.all_context = nullcontext
     agent.rank, agent.device = 0, 'cuda'
@@ -444,6 +445,7 @@ def test_stateless_worker_build_allocates_no_state_ids_or_compact_schema(monkeyp
     _executor(model, cache)
     assert cache.compact_state_capacity is None
     agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent._init_weight_sync()
     agent.pd_runtime = None
     agent.all_context = nullcontext
     agent.rank, agent.device = 0, 'cuda'

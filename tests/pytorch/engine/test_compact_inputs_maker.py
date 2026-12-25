@@ -2,11 +2,12 @@
 """Real scheduler/InputMaker bank snapshots before worker-side ID binding."""
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import torch
 
+from lmdeploy.messages import PytorchEngineConfig
 from lmdeploy.pytorch.compact_state import SSMStateCursor
 from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig, SSMStateCapacity
 from lmdeploy.pytorch.disagg.config import EngineRole
@@ -1364,6 +1365,9 @@ def test_engine_sleep_keeps_compact_holds_until_successful_worker_drain(failure)
     ticket = packet['cache_inputs'].ssm_state_access_id
     access = owner._accesses[ticket]
     engine = Engine.__new__(Engine)
+    engine.engine_config = PytorchEngineConfig()
+    engine._initial_offload_pending = False
+    engine._sleeping_tags = set()
     engine.req_manager, engine.scheduler = RequestManager(), scheduler
     engine._sleeping_tags = set()
     engine.end_session = scheduler.end_session
@@ -1384,7 +1388,7 @@ def test_engine_sleep_keeps_compact_holds_until_successful_worker_drain(failure)
     engine._engine_loop = SimpleNamespace(drain_for_sleep=scheduling_drain,
                                           reset_runtime_state=lambda: events.append('reset-runtime'))
     engine.engine_conn = SimpleNamespace(reset=lambda: None)
-    engine.executor = SimpleNamespace(sleep=worker_drain)
+    engine.executor = SimpleNamespace(sleep_admission_error=AsyncMock(return_value=[None]), sleep=worker_drain)
     if failure:
         with pytest.raises(RuntimeError, match='injected worker'):
             asyncio.run(engine.sleep())
@@ -1414,6 +1418,9 @@ def test_compact_sleep_reset_waits_for_both_real_device_events(slow_rank):
             streams.append(torch.cuda.Stream())
             events.append(torch.cuda.Event())
     engine = Engine.__new__(Engine)
+    engine.engine_config = PytorchEngineConfig()
+    engine._initial_offload_pending = False
+    engine._sleeping_tags = set()
     engine.req_manager, engine.scheduler = RequestManager(), scheduler
     engine._sleeping_tags = set()
     engine.end_session = scheduler.end_session
@@ -1448,7 +1455,7 @@ def test_compact_sleep_reset_waits_for_both_real_device_events(slow_rank):
             assert all(event.query() for event in events)
             assert not access.finished
 
-        engine.executor = SimpleNamespace(sleep=workers)
+        engine.executor = SimpleNamespace(sleep_admission_error=AsyncMock(return_value=[None]), sleep=workers)
         await engine.sleep()
         assert access.finished and not owner._units and not scheduler.state_checkpoints._forwards
     asyncio.run(scenario())

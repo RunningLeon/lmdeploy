@@ -20,6 +20,7 @@ from lmdeploy.pytorch.nn.rotary_embedding import get_rope_theta
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 from lmdeploy.utils import get_logger
 
+from .deepseek_checkpoint import predictor_prefixes
 from .deepseek_v2 import DeepseekV2DecoderLayer
 from .utils.cudagraph import CudaGraphMeta, CudaGraphMixin
 
@@ -202,9 +203,7 @@ class DeepseekMTPModel(nn.Module, CudaGraphMixin):
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         """Skip target layers when streaming an MTP draft from the same
         checkpoint."""
-        start = self.config.num_hidden_layers
-        count = getattr(self.config, 'num_nextn_predict_layers', 1)
-        return not any(f'.layers.{idx}.' in name for idx in range(start, start + count))
+        return not name.startswith(predictor_prefixes(self.config))
 
     def __init__(
         self,

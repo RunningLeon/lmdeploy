@@ -27,6 +27,7 @@ from lmdeploy.serve.utils.server_utils import validate_json_request
 
 def register(router: APIRouter, server_context) -> None:
 
+    ce_requests = set()
     lifecycle_lock = asyncio.Lock()
     inflight = set()  # Keep admitted operations alive even if their HTTP waiter leaves.
 
@@ -49,14 +50,29 @@ def register(router: APIRouter, server_context) -> None:
         async def serialized(*args, **kwargs):
             # Queued requests remain cancellable. Once admitted, the operation
             # owns the lock until the RPC and completion bookkeeping finish.
-            await lifecycle_lock.acquire()
+            sockets = None
+            if handler.__name__ == 'update_weights_from_ipc':
+                request = kwargs['request'] if 'request' in kwargs else args[0]
+                sockets = tuple(sorted(request.zmq_handles.items()))
+                if sockets in ce_requests:
+                    message = 'Checkpoint-engine IPC update already in progress for these sockets.'
+                    return JSONResponse({'success': False, 'message': message}, status_code=HTTPStatus.BAD_REQUEST)
+                ce_requests.add(sockets)
+            try:
+                await lifecycle_lock.acquire()
+            except BaseException:
+                ce_requests.discard(sockets)
+                raise
             try:
                 task = asyncio.create_task(handler(*args, **kwargs))
             except BaseException:
                 lifecycle_lock.release()
+                ce_requests.discard(sockets)
                 raise
             inflight.add(task)
             task.add_done_callback(finished)
+            if sockets is not None:
+                task.add_done_callback(lambda _: ce_requests.discard(sockets))
             try:
                 return await asyncio.shield(task)
             except asyncio.CancelledError:
@@ -100,7 +116,12 @@ def register(router: APIRouter, server_context) -> None:
     async def update_params(request: UpdateParamsRequest,
                       raw_request: Request = None):
         """Update weights for the model."""
-        await run_in_threadpool(server_context.async_engine.engine.update_params, request)
+        try:
+            await run_in_threadpool(server_context.async_engine.engine.update_params, request)
+        except ValueError as exc:
+            # Ray may wrap the validation error with a worker traceback; do not expose it.
+            detail = str(exc).strip().splitlines()
+            return create_error_response(HTTPStatus.BAD_REQUEST, detail[-1] if detail else 'Invalid weight update')
         return JSONResponse(content=None)
 
     def _check_pytorch_backend_for_disagg_weight_update():
@@ -178,9 +199,9 @@ def register(router: APIRouter, server_context) -> None:
         if not async_engine.is_sleeping or 'kv_cache' not in async_engine.sleeping_tags:
             reject_reason = ('Engine is not prepared for a checkpoint-engine update. Call POST /sleep and '
                              'POST /wakeup?tags=weights before updating online.')
-        success, message = await async_engine.engine.update_weights_from_ipc(request, reject_reason)
-        if success:
-            async_engine.complete_weights_update()
+        success, message = await async_engine.receive_weight_update(
+            async_engine.engine.update_weights_from_ipc, request, reject_reason,
+            finished=True, ce_handles=request.zmq_handles)
         return JSONResponse(
             content={'success': success, 'message': message},
             status_code=HTTPStatus.OK if success else HTTPStatus.BAD_REQUEST)
@@ -216,11 +237,8 @@ def register(router: APIRouter, server_context) -> None:
         if err is not None:
             return err
         async_engine = server_context.async_engine
-        success, message = await async_engine.engine.update_weights_from_distributed(request)
-        if success and request.finished:
-            # Receiving every bucket initializes weights but must not wake KV cache.
-            # Keep the same lifecycle contract as checkpoint-engine IPC updates.
-            async_engine.complete_weights_update()
+        success, message = await async_engine.receive_weight_update(
+            async_engine.engine.update_weights_from_distributed, request, finished=request.finished)
         content = {'success': success, 'message': message}
         return JSONResponse(
             content=content,
@@ -267,7 +285,7 @@ def register(router: APIRouter, server_context) -> None:
             try:
                 await async_engine.sleep(level)
             except RequestError as exc:
-                return create_error_response(exc.status_code, exc.message)
+                return create_request_error_response(exc)
         return Response(status_code=200)
 
     @router.post('/wakeup', dependencies=[Depends(validate_json_request)])
@@ -275,7 +293,13 @@ def register(router: APIRouter, server_context) -> None:
     async def wakeup(raw_request: Request = None):
         tags = raw_request.query_params.getlist('tags')
         tags = tags or None
-        server_context.async_engine.wakeup(tags)
+        try:
+            from lmdeploy.pytorch.weight_sync.sleep_wakeup import WakeConflict
+            server_context.async_engine.wakeup(tags)
+        except WakeConflict as exc:
+            return create_error_response(HTTPStatus.CONFLICT, str(exc))
+        except RequestError as exc:
+            return create_request_error_response(exc)
         return Response(status_code=200)
 
     @router.get('/is_sleeping')

@@ -7,6 +7,7 @@ import random
 import time
 from contextlib import asynccontextmanager
 from copy import deepcopy
+from functools import cached_property
 from typing import Any, Literal
 
 import torch
@@ -47,6 +48,7 @@ from lmdeploy.vl.media.base import MediaInputError
 from .content_stop import BufferedEngineStream, ChatContentStop
 from .exceptions import ErrorCode, RequestError, SafeRunException
 from .generation_config import validate_reasoning_effort
+from .pytorch_sleep import PytorchSleepClient
 
 logger = get_logger('lmdeploy')
 
@@ -416,18 +418,17 @@ class AsyncEngine:
             if self.backend != 'pytorch' or not await self.engine.can_reuse_weight_version(weight_version):
                 raise RequestError(ErrorCode.REQUEST_CONFLICT,
                                    'Expected weight version is not committed on every worker.')
-        if self.backend == 'pytorch':
-            if error := await self.engine.get_sleep_error(level):
-                raise RequestError(ErrorCode.UNSUPPORTED_FEATURE, error)
-            # DP workers wait for wakeup after a successful sleep. A retry
-            # must not wait for a second sleep signal under the lifecycle lock.
-            if self.sleeping_tags == {'weights', 'kv_cache'} and not self._initial_offload_pending:
-                if self._sleep_request == (level, weight_version):
+        if isinstance(self.backend_config, PytorchEngineConfig):
+            if (self.sleeping_tags == {'weights', 'kv_cache'} and not getattr(self, '_initial_offload_pending', True)
+                    and not self._sleep_client.pending_release):
+                if getattr(self, '_sleep_request', None) == (level, weight_version):
                     return
                 raise RequestError(ErrorCode.REQUEST_CONFLICT, 'Wake up before changing the sleep request.')
             if self.sleeping_tags == {'kv_cache'} and self.backend_config.dp > 1:
                 raise RequestError(ErrorCode.REQUEST_CONFLICT, 'Wake up the DP KV cache before sleeping again.')
-        self._initial_offload_pending = False
+            await self._sleep_client.sleep(level, weight_version)
+            self._sleep_request = (level, weight_version)
+            return
         self.is_sleeping = True
         self.sleeping_tags = {'weights', 'kv_cache'}
         try:
@@ -449,6 +450,35 @@ class AsyncEngine:
                 logger.warning('Could not recover backend state after failed sleep.', exc_info=True)
             raise
 
+    @cached_property
+    def _sleep_client(self):
+        return PytorchSleepClient(self.engine, self._drain_for_sleep, self._replace_sleeping_tags)
+
+    _draining_for_sleep = False
+
+    @property
+    def inference_paused(self):
+        return self._draining_for_sleep or self.is_sleeping
+
+    @asynccontextmanager
+    async def _drain_for_sleep(self):
+        self._draining_for_sleep = True
+        try:
+            if not self.is_sleeping:
+                await self.stop_all_session()
+            self._initial_offload_pending = False
+            yield
+        finally:
+            self._draining_for_sleep = False
+
+    def _replace_sleeping_tags(self, tags, *, unspent=False):
+        if unspent:
+            # A reserved transition with both tags still set can only be cold startup.
+            self._initial_offload_pending = tags == {'weights', 'kv_cache'}
+        previous, self.sleeping_tags = self.sleeping_tags, tags
+        self.is_sleeping = bool(tags)
+        return previous
+
     def wakeup(self, tags: list[str] | None = None):
         """Wake up the model.
 
@@ -459,6 +489,12 @@ class AsyncEngine:
                 wake_up should be called with all tags (or None) before the
                 engine is used again.
         """
+        if isinstance(self.backend_config, PytorchEngineConfig):
+            self._sleep_client.require_idle()
+            if tags and set(tags) - {'weights', 'kv_cache'}:
+                raise RequestError(ErrorCode.INVALID_REQUEST, f'Invalid wake tags: {tags}')
+            if tags and set(tags) - self.sleeping_tags:
+                raise RequestError(ErrorCode.REQUEST_CONFLICT, 'Requested memory is not asleep')
         tags = tags or list(self.sleeping_tags)
         if any(tag not in self.sleeping_tags for tag in tags):
             logger.warning(f'some tag in {tags} not in sleeping tags {self.sleeping_tags}')
@@ -468,18 +504,27 @@ class AsyncEngine:
         # for TM backend, sleep/wakeup will reset gateway, therefore we need to rebuild instances
         if self.backend == 'turbomind' and 'kv_cache' in tags:
             self.session_mgr.build_request_handle_pool(self.engine, self.backend_config.max_batch_size)
-        self.sleeping_tags = self.sleeping_tags - set(tags)
-        self.is_sleeping = bool(self.sleeping_tags)
+        self._replace_sleeping_tags(self.sleeping_tags - set(tags))
+
+    async def receive_weight_update(self, receive, *args, finished, ce_handles=None):
+        """A final bucket publishes readiness before the next sleep can
+        start."""
+        async def update():
+            success, message = await receive(*args)
+            if success and finished:
+                self.complete_weights_update()
+            return success, message
+
+        return await self._sleep_client.run_update(update, ce_handles=ce_handles)
 
     def complete_weights_update(self):
         """Record that externally supplied weights are ready.
 
-        This does not wake the KV cache or enable inference. The caller must
-        explicitly wake ``kv_cache`` after the weight update succeeds.
+        This does not wake the KV cache. Inference stays blocked until the
+        explicit ``kv_cache`` wake and the weight update have both succeeded.
         """
         self.engine.complete_weights_update()
-        self.sleeping_tags.discard('weights')
-        self.is_sleeping = bool(self.sleeping_tags)
+        self._replace_sleeping_tags(self.sleeping_tags - {'weights'})
 
     def _determine_gen_config(self, input_ids, gen_config: GenerationConfig | None = None) -> GenerationConfig:
         """Determine the generation configuration."""

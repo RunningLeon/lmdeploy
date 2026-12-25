@@ -7,6 +7,10 @@ from lmdeploy.messages import KVTransferConfig
 from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 
 
+def publish(agent, **kwargs):
+    agent._store.publish(agent.cache_config, agent.kv_connector, agent.dist_config, agent.dist_ctx, **kwargs)
+
+
 def config(extra, connector='MooncakeStoreConnector'):
     return SimpleNamespace(kv_transfer_config=KVTransferConfig(
         kv_connector=connector, kv_role='kv_both', kv_connector_extra_config=extra), num_gpu_blocks=16384)
@@ -14,6 +18,7 @@ def config(extra, connector='MooncakeStoreConnector'):
 
 def agent_with(extra):
     agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent._init_weight_sync()
     agent.cache_config = config(extra)
     agent.spec_agent = SimpleNamespace(set_cache_config=Mock())
     agent.memdecode_agent = None
@@ -76,7 +81,7 @@ def test_resolved_version_survives_refresh_into_actual_worker_key(version, monke
     agent.kv_connector = None
     agent.dist_config = SimpleNamespace(world_size=1)
     agent.dist_ctx = SimpleNamespace(rank=0, cpu_group=None)
-    agent._advance_rl_store_weight_version(version=version)
+    publish(agent, version=version)
     committed = agent.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version']
     incoming = CacheConfig(max_batches=1, block_size=64, num_cpu_blocks=0, num_gpu_blocks=4,
                            kv_transfer_config=KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_both',

@@ -219,24 +219,30 @@ class EngineWorkerBase:
         """
         return self.engine.p2p_drop_connect(drop_conn_request)
 
-    async def get_sleep_error(self, level: int = 1) -> str | None:
-        """Forward the side-effect-free sleep capability query."""
-        return await self.engine.get_sleep_error(level)
+    async def reserve_sleep(self, level: int, ticket: str):
+        return await self.engine.reserve_sleep(level, ticket)
 
     async def can_reuse_weight_version(self, weight_version: str) -> bool:
         """Check whether this engine can reuse the requested Store version."""
         return await self.engine.can_reuse_weight_version(weight_version)
 
-    async def sleep(self, level: int = 1, weight_version: str | None = None):
-        """sleep."""
-        if weight_version is None:
-            await self.engine.sleep(level)
-        else:
-            await self.engine.sleep(level, weight_version=weight_version)
+    async def release_sleep_reservation(self, ticket: str):
+        return await self.engine.release_sleep_reservation(ticket)
+
+    async def sleep(self, level: int = 1, ticket: str | None = None, weight_version: str | None = None):
+        return await self.engine.sleep(level, ticket,
+            **({'weight_version': weight_version} if weight_version is not None else {}))
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
-        return self.engine.wakeup(tags)
+        from lmdeploy.pytorch.weight_sync.sleep_wakeup import WakeConflict
+
+        try:
+            self.engine.wakeup(tags)
+        except WakeConflict as exc:
+            # Ray wraps the exception but preserves its cause; ZMQ would stringify it.
+            cause = getattr(exc, 'cause', exc)
+            return str(cause)
 
     def update_params(self, request: Any):
         """Update params."""

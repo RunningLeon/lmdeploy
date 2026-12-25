@@ -38,7 +38,6 @@ export PS_P2P_STORE_RDMA_DEVICES=mlx5_0,mlx5_1
 因此该环境下 Broadcast 也可能需要设置 HCA。向 LMDeploy 提交 CUDA IPC buffer
 的 ParameterServer 进程必须与对应 LMDeploy worker 位于同一块物理 GPU，传输前
 需要校验 CUDA UUID。
-该共卡要求针对最终导出 CUDA IPC buffer 的 inference-side ParameterServer。
 P2P source ParameterServer 可以保留在远端训练节点；inference-side joining
 ParameterServer 先通过 Mooncake/RDMA 从 source 拉取，再在本地导出给 LMDeploy。
 
@@ -80,7 +79,13 @@ lmdeploy serve api_server /path/to/Qwen3.5-35B-A3B \
 endpoint 会遗漏其他 rank 持有的 expert，驱动必须在传输前拒绝这种请求。
 
 此时服务处于 healthy-but-sleeping 状态，在权重和 KV cache 都就绪前会拒绝
-推理请求。
+推理请求。空模型仍占用显存。若训练在首次换权前需要这部分显存，先调用
+`sleep?level=2`，换权前调用 `wakeup?tags=weights`。完整权重更新成功后再唤醒 `kv_cache`。
+
+丢失 POST 响应不会回滚已经开始的接收，不要用同一组 socket 句柄重发。冷启动若未显式唤醒 weights，接收成功后，
+`GET /update_weights_from_ipc` 返回的 `sleeping_tags` 将不再包含 `weights`；此时只需唤醒 `kv_cache`。
+
+下一轮 sleep 会等待已受理的 CE 接收或外部 NCCL bucket 完成。只有成功的末包才发布权重就绪，旧回执不会清除新一轮的标签。
 
 启动 ParameterServer 传输前检查接收端：
 
@@ -198,20 +203,37 @@ curl -X POST -H 'Authorization: Bearer YOUR_API_KEY' \
   -H 'Content-Type: application/json' -d '{}' \
   'http://127.0.0.1:23333/sleep?level=2'
 
-# 2. 重建空的 CUDA 权重空间。
+# 2. 恢复 CUDA 权重映射，准备接收新权重。
 curl -X POST -H 'Authorization: Bearer YOUR_API_KEY' \
   -H 'Content-Type: application/json' -d '{}' \
   'http://127.0.0.1:23333/wakeup?tags=weights'
 
 # 3. 检查 GET /update_weights_from_ipc，然后运行 ps.update(...)。
 
-# 4. 重建 KV cache 并恢复推理。
+# 4. 恢复 KV cache 并恢复推理。
 curl -X POST -H 'Authorization: Bearer YOUR_API_KEY' \
   -H 'Content-Type: application/json' -d '{}' \
   'http://127.0.0.1:23333/wakeup?tags=kv_cache'
 ```
 
-Level 1 保留旧权重的 CPU 副本；Level 2 丢弃旧权重，并在更新前重建空模型。
+CUDA 上，level 1 将权重备份到 CPU；无需换权时可一起唤醒两个标签。level 2 保留虚拟地址但丢弃可重载权重的内容，必须完成全量换权后才能唤醒 KV。
+恢复已有 KV 时不会重新计算容量。若全组预检未通过，所有 rank 均未开始映射，释放显存后可重试同一请求；若映射开始后失败，则需重建受影响的副本。
+
+CUDA Graph 记录的是张量的 GPU 虚拟地址。LMDeploy 用 CUDA 虚拟内存管理（VMM）在 sleep 时释放权重和 KV cache 的物理显存，但保留虚拟地址；wake 时把物理显存映射回原地址。写入新权重、清零 KV 后，只要各 rank 确认原图和通信资源的绑定仍有效，就直接回放原有 decode 图，不做 reset 或重新捕图。若 sleep 时释放了图依赖的资源（例如 EP 的 DeepEP buffer），则必须先退役旧图，在 wake 时重建资源并重新捕图。
+
+启用 MTP 时，target 与 draft 各自保留 KV 布局，但一同释放和恢复显存。唤醒 KV 前请为两侧缓存留足显存。
+
+empty-init 的 rollout worker 只需模型配置与 tokenizer，不需要 target 或 draft 的权重分片。
+全量换权按本 rank 的 target/MTP draft 所需的 **HF 输入名**验收，共享 embedding 只需发送一次。
+末包可以为空；它表示传输结束，不证明权重齐全。漏发必需的 draft 权重时不能唤醒 KV。
+
+直接传原始模型目录。empty-init 根据模型配置和 HF 到 loader 的映射确定应收输入，不从收到的包推断。XTuner 发送 BF16 expert、接收端做 MoE-only 在线 FP8 时不需要发送 scale；发送已量化的 block-FP8 权重时，必须同时发送配套 scale，保留原始分块形状及 checkpoint 中的 FP32、BF16 或 FP16 类型，不要按激活类型转换。
+
+Qwen3.5、GLM-5.2 和 GLM-5.3 Flash 的训练端可以保留物理预测层，即使 rollout 不开 MTP。仅 target 的 rollout 可以不发这些预测层；开启 MTP 后，本 rank 持有的 draft 权重仍是必需项。
+
+GLM-5.3 Flash 的纯文本 RL 应给 rollout worker 传入 `PytorchEngineConfig(language_model_only=True, empty_init=True, ...)`。文本 trainer 不导出视觉权重；若 rollout 构建了真实视觉塔，则必须同步完整的视觉权重，空的 final 包不能初始化它。请核对 XTuner rollout worker 实际创建的 backend config，而不只是模型路径。
+
+空初始化后，worker 记录本 rank 的 target 和 draft 布局。首次二级休眠只跳过能够由全量换权整块覆盖、且没有别名需要旧值的分配；其余分配仍备份到 CPU。唤醒 weights 会重新映射同一模型，不代表权重已就绪，也不会改变训练端应发送的输入规格（在线 FP8 仍可接收 BF16）。
 
 ## 失败恢复
 

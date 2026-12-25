@@ -702,7 +702,8 @@ def test_async_model_forward_transitions_dp_global_phase_in_draft_loop(
         assert agent.proposer.model.get_meta().padding_batch_size == 3
 
 
-def test_spec_model_agent_warmup_adds_dp_meta_for_draft_capture(monkeypatch):
+@pytest.mark.parametrize('num_spec_tokens,shared_topk', [(3, False), (2, True), (1, True)])
+def test_spec_model_agent_warmup_adds_dp_meta_for_draft_capture(monkeypatch, num_spec_tokens, shared_topk):
     """Draft warmup must mark decode graph captures as DP-global decode."""
     import lmdeploy.pytorch.spec_decode.spec_agent as spec_agent_mod
     from lmdeploy.pytorch.config import DistConfig
@@ -737,7 +738,8 @@ def test_spec_model_agent_warmup_adds_dp_meta_for_draft_capture(monkeypatch):
                                                           dtype=target_dtype)
             return inputs
 
-    class DummyDraftModel:
+    class DummyDraftModel(torch.nn.Module):
+        uses_dsa_topk_buffer = shared_topk
 
         def get_capture_batch_sizes(self):
             return [2]
@@ -778,12 +780,14 @@ def test_spec_model_agent_warmup_adds_dp_meta_for_draft_capture(monkeypatch):
     agent.inputs_strategy = DummyInputsStrategy()
     agent.proposer = DummyProposer()
     agent.model_config = SimpleNamespace(vocab_size=11, dtype=torch.float32, hidden_size=8)
-    agent.num_spec_tokens = 3
+    agent.num_spec_tokens = num_spec_tokens
     agent.make_dummy_meta = None
 
     forwarded = []
+    reuse = []
 
     def forward_impl(inputs):
+        reuse.append(inputs.model_metas)
         forwarded.append({
             'num_tokens': inputs.input_ids.numel(),
             'batch_size': inputs.seq_length.numel(),
@@ -799,7 +803,12 @@ def test_spec_model_agent_warmup_adds_dp_meta_for_draft_capture(monkeypatch):
 
     assert barrier_calls == [cpu_group]
     assert len(sync_calls) == 3
-    assert build_calls == [(4, [4, 4]), (8, [8, 8]), (2, [2, 2])]
+    wide = 2 * (num_spec_tokens + 1)
+    assert build_calls == [(4, [4, 4]), (wide, [wide, wide]), (2, [2, 2])]
+    if shared_topk and num_spec_tokens > 1:
+        assert reuse.pop() == [dict(skip_topk=True)] * 2
+        assert forwarded.pop() == forwarded[-1]  # one-token decode, same DP metadata
+    assert reuse == [None] * 3
     assert forwarded == [
         {
             'num_tokens': 4,
@@ -810,7 +819,7 @@ def test_spec_model_agent_warmup_adds_dp_meta_for_draft_capture(monkeypatch):
             'global_is_decoding': False,
         },
         {
-            'num_tokens': 8,
+            'num_tokens': wide,
             'batch_size': 2,
             'is_decoding': True,
             'dp_batches': [2, 2],

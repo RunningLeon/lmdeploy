@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from fastapi import APIRouter
 
+from lmdeploy.messages import PytorchEngineConfig
 from lmdeploy.serve.core.async_engine import AsyncEngine
 from lmdeploy.serve.openai.endpoints.management import register
 from lmdeploy.serve.openai.protocol import UpdateWeightsFromDistributedRequest
@@ -15,9 +16,13 @@ from lmdeploy.serve.openai.protocol import UpdateWeightsFromDistributedRequest
 def make_endpoint(*, success=True, tags=('weights', 'kv_cache')):
     engine = AsyncEngine.__new__(AsyncEngine)
     engine.backend = 'pytorch'
+    engine.backend_config = PytorchEngineConfig(empty_init=True)
+    engine._initial_offload_pending = bool(tags)
+    engine._sleep_request = None
     engine.sleeping_tags = set(tags)
     engine.is_sleeping = bool(tags)
     engine.engine = SimpleNamespace(
+        reserve_sleep=AsyncMock(return_value=None), release_sleep_reservation=AsyncMock(return_value=False),
         update_weights_from_distributed=AsyncMock(return_value=(success, 'done')),
         complete_weights_update=Mock(),
         wakeup=Mock(),
@@ -209,11 +214,11 @@ def test_sleep_retry_does_not_wait_for_another_dp_round(query):
         backend = frontend.engine
         backend.get_sleep_error = AsyncMock(return_value=None)
         backend.can_reuse_weight_version = AsyncMock(side_effect=lambda v: v == 'v1')
-        frontend.backend_config = SimpleNamespace(dp=2)
+        frontend.backend_config = PytorchEngineConfig(dp=2)
         sleeping = asyncio.Event()
         sleeping.set()
 
-        async def sleep(level, weight_version=None):
+        async def sleep(level, ticket, weight_version=None):
             await sleeping.wait()
             sleeping.clear()
 
@@ -265,11 +270,69 @@ def test_empty_init_offloads_once_before_retry(fail_offload):
             first = await client.post('/sleep?level=2', json={})
             retry = await client.post('/sleep?level=2', json={})
             assert (first.status_code, retry.status_code) == ((500, 409) if fail_offload else (200, 200))
-            backend.sleep.assert_awaited_once_with(2)
-            frontend.stop_all_session.assert_awaited_once()
+            assert backend.sleep.await_count == 1 and backend.sleep.await_args.args[0] == 2
+            frontend.stop_all_session.assert_not_awaited()
             if not fail_offload:
                 assert (await client.post('/wakeup?tags=weights', json={})).status_code == 200
                 backend.wakeup.assert_called_once_with(['weights'])
                 assert frontend.sleeping_tags == {'kv_cache'}
+
+
+    asyncio.run(asyncio.wait_for(exercise(), 5))
+
+
+def test_cancelled_nonfinal_bucket_holds_executor_lock_until_receive_returns():
+    from threading import Event
+
+    from lmdeploy.pytorch.engine.engine import Engine
+
+    async def exercise():
+        first, release, queued = Event(), Event(), asyncio.Event()
+        order = []
+
+        def receive(req):
+            name, = req.names
+            order.append(f'enter-{name}')
+            if name == 'a':
+                first.set()
+                assert release.wait(5)
+            order.append(f'exit-{name}')
+            return True, 'ok'
+
+        service, endpoint = make_endpoint()
+        backend = Engine.__new__(Engine)
+        backend._weights_update_lock = None
+        backend.executor = SimpleNamespace(update_weights_from_distributed=receive)
+        service.engine = backend
+        run = backend._run_weights_update
+
+        async def observe(func, request):
+            if request.names == ['b']:
+                queued.set()
+            return await run(func, request)
+
+        backend._run_weights_update = observe
+
+        def post(name):
+            req = UpdateWeightsFromDistributedRequest(names=[name], shapes=[[1]], dtypes=['float32'],
+                                                      group_name='train', finished=False)
+            return asyncio.create_task(endpoint(req))
+
+        a = post('a')
+        try:
+            assert await asyncio.to_thread(first.wait, 2)
+            a.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await a
+            assert backend._weights_update_lock.locked()  # The first executor call is still running.
+            b = post('b')
+            await asyncio.sleep(0)
+            assert not b.done()  # Handler admission serializes this bucket before the executor lock.
+            assert backend._weights_update_lock.locked()
+        finally:
+            release.set()
+        assert (await asyncio.wait_for(b, 2)).status_code == 200
+        assert order == ['enter-a', 'exit-a', 'enter-b', 'exit-b']
+        assert service.sleeping_tags == {'weights', 'kv_cache'}
 
     asyncio.run(exercise())

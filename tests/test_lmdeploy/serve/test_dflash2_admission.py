@@ -10,6 +10,7 @@ import pytest
 from fastapi import APIRouter, FastAPI
 from fastapi.responses import StreamingResponse
 
+from lmdeploy.messages import PytorchEngineConfig
 from lmdeploy.pytorch.engine.engine import Engine
 from lmdeploy.pytorch.engine.mp_engine.base import MPEngine
 from lmdeploy.pytorch.engine.mp_engine.base_worker import EngineWorkerBase
@@ -40,6 +41,8 @@ def _frontend(architecture='DFlash2DraftModel', through_mp=False):
         model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=[architecture])))
     coordinator._sleeping_tags = set()
     coordinator._engine_loop = None
+    coordinator._initial_offload_pending = False
+    coordinator._ipc_updates = set()
     coordinator.req_manager = RequestManager()
     coordinator.engine_conn = SimpleNamespace(reset=Mock())
     coordinator._block_new_inputs = Mock()
@@ -48,12 +51,13 @@ def _frontend(architecture='DFlash2DraftModel', through_mp=False):
     coordinator.scheduler = SimpleNamespace(
         reset_cache_after_worker_drain=Mock(), pd_coordinator=SimpleNamespace(require_drained=Mock()))
     coordinator.executor = SimpleNamespace(
-        sleep=AsyncMock(), wakeup=Mock(), update_weights_from_ipc=Mock(),
+        sleep_admission_error=AsyncMock(return_value=[None]), sleep=AsyncMock(), wakeup=Mock(),
+        update_weights_from_ipc=Mock(),
         get_checkpoint_engine_status=Mock(return_value=[
             dict(ready=True, message='ready', checkpoint_engine_version='0.4.2', device_uuid='GPU-test', rank=0)]))
     frontend = AsyncEngine.__new__(AsyncEngine)
     frontend.backend = 'pytorch'
-    frontend.backend_config = SimpleNamespace(device_type='cuda')
+    frontend.backend_config = PytorchEngineConfig()
     frontend.engine = _LocalMPEngine(coordinator) if through_mp else coordinator
     frontend.is_sleeping = False
     frontend.sleeping_tags = set()
@@ -153,7 +157,7 @@ def test_ipc_readiness_after_level1_sleep_and_weights_wakeup(through_mp, archite
         if architecture == 'DFlash2DraftModel':
             assert 'DFlash2' in status['message']
             with pytest.raises(ValueError, match='DFlash2'):
-                await frontend.engine.update_weights_from_ipc(object())
+                await frontend.engine.update_weights_from_ipc(SimpleNamespace(zmq_handles={}))
         coordinator.executor.update_weights_from_ipc.assert_not_called()
         frontend.wakeup(['kv_cache'])
         assert not frontend.is_sleeping
@@ -179,6 +183,7 @@ def test_non_dflash2_level2_sleep_keeps_existing_behavior(through_mp):
 def test_turbomind_sleep_does_not_require_pytorch_admission():
     frontend = AsyncEngine.__new__(AsyncEngine)
     frontend.backend = 'turbomind'
+    frontend.backend_config = None
     frontend.is_sleeping = False
     frontend.sleeping_tags = set()
     frontend.stop_all_session = AsyncMock()
@@ -189,10 +194,16 @@ def test_turbomind_sleep_does_not_require_pytorch_admission():
 
 
 @pytest.mark.parametrize('through_mp', [False, True])
-def test_failed_sleep_capability_query_does_not_abort_sessions(through_mp):
+@pytest.mark.parametrize('stage', ['capability', 'rank_vote'])
+def test_failed_sleep_capability_query_does_not_abort_sessions(through_mp, stage):
     async def run():
         frontend, coordinator, _ = _frontend(through_mp=through_mp)
-        coordinator.get_sleep_error = AsyncMock(side_effect=RuntimeError('admission unavailable'))
+        error = RuntimeError('admission unavailable')
+        if stage == 'capability':
+            coordinator.get_sleep_error = AsyncMock(side_effect=error)
+        else:
+            coordinator.get_sleep_error = AsyncMock(return_value=None)
+            coordinator.executor.sleep_admission_error = AsyncMock(side_effect=error)
         with pytest.raises(RuntimeError, match='admission unavailable'):
             await frontend.sleep(2)
         assert not frontend.is_sleeping

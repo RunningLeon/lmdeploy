@@ -461,3 +461,7 @@ Partial continuation 示例：输入 `A B C`，生成 `D E` 后暂停，客户�
    - **客户端匹配。** 对于 `/v1/completions`，以及未启用上述 GLM 正文匹配的 `/v1/chat/completions` 请求，服务端会跳过多 token 停止串。需要遇到这类字符串就停止时，可以使用流式客户端，每收到一批就检查已拼接的文本，匹配成功后退出读取循环。这样也能识别从上一批末尾延续到下一批开头的停止串。
 
 4. 自定义对话模板，请参考[chat_template.md](../advance/chat_template.md)
+
+## CUDA PyTorch 服务的 sleep/wakeup 迁移
+
+普通推理请用 level 1：保留权重，直接 `POST /wakeup` 即可恢复。本版本 CUDA level 2 仅支持 Ray；Uni 和 MP 会在排空请求前拒绝 level 2。Ray 的 level 2 不会从磁盘重载：先唤醒 `weights`，发送完整权重更新，再唤醒 `kv_cache`。唤醒被拒不代表模型已就绪。

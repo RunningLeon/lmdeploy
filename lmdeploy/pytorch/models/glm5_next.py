@@ -78,6 +78,7 @@ from lmdeploy.pytorch.nn.norm import RMSNormGated
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 from lmdeploy.vl.constants import Modality
 
+from .deepseek_checkpoint import predictor_layers
 from .deepseek_v2 import DeepseekV2MLP, DeepseekV2MoE
 from .deepseek_v32 import DeepseekV32Attention, DeepseekV32ForCausalLM
 from .glm4_1v import (
@@ -87,6 +88,7 @@ from .glm4_1v import (
 )
 from .glm_moe_dsa import DSATopKIndicesBuffer
 from .glm_moe_dsa_mtp import GlmMoeDsaMTPModel, GlmMoeDsaMultiTokenPredictor
+from .glm_schema import glm_local_name, target_schema
 from .qwen3_vl import Qwen3VLInputProcessor
 from .utils.cudagraph import PiecewiseCudaGraphMixin
 from .utils.model import build_embedding, vlm_model
@@ -1707,6 +1709,8 @@ class Glm5NextModel(nn.Module):
 class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGraphMixin):
     """GLM-5.3 conditional-generation wrapper for text, image and video."""
 
+    get_checkpoint_weight_schema = target_schema
+
     # Padding changes BF16 projection rounding. Preserve the original GEMM
     # row count; partial prefill buckets retain the eager numerical path.
     piecewise_cuda_graph_token_padding = False
@@ -2119,19 +2123,16 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
                  'down'),
             ])
 
+        predictors = predictor_layers(self.config) if is_mtp else ()
         params_dict = dict(self.named_parameters())
         for checkpoint_name, loaded_weight in weights:
-            is_visual_weight = checkpoint_name.startswith('model.visual.')
-            if checkpoint_name.startswith('model.visual.'):
-                if getattr(self.visual, '_is_dummy_mod', False):
-                    continue
-                name = checkpoint_name.replace('model.visual.', 'visual.', 1)
-            else:
-                name = checkpoint_name.replace('model.language_model.',
-                                               'model.', 1)
+            name = glm_local_name(checkpoint_name)
+            is_visual_weight = name.startswith('visual.')
+            if is_visual_weight and (is_mtp or getattr(self.visual, '_is_dummy_mod', False)):
+                continue
             layer_idx = self._layer_idx(name)
             if is_mtp:
-                if layer_idx != self.config.num_hidden_layers:
+                if layer_idx not in predictors:
                     continue
                 name = self._rewrite_spec_layer_name(layer_idx, name)
             elif layer_idx is not None and layer_idx >= self.config.num_hidden_layers:
@@ -2312,6 +2313,4 @@ class Glm5NextMTPModel(GlmMoeDsaMTPModel):
     _layer_idx = staticmethod(Glm5NextForConditionalGeneration._layer_idx)
 
     def load_weights(self, weights):
-        weights = ((name, weight) for name, weight in weights
-                   if self._layer_idx(name) == self.config.num_hidden_layers)
         Glm5NextForConditionalGeneration.load_weights(self, weights, is_mtp=True)

@@ -35,6 +35,7 @@ from lmdeploy.pytorch.nn.moe.route import RouterGemm
 from lmdeploy.pytorch.nn.rotary_embedding import get_rope_parameters, get_rope_theta
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
+from .deepseek_checkpoint import predictor_prefixes
 from .patch import add_prefix
 from .utils.cudagraph import CudaGraphMixin
 
@@ -1329,12 +1330,6 @@ class DeepseekV2ForCausalLM(nn.Module, CudaGraphMixin):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         """Load weights."""
 
-        def __skip_nextn(name, nextn_keys):
-            for nextn_key in nextn_keys:
-                if nextn_key in name:
-                    return True
-            return False
-
         def __skip_layers():
             """We might change the number of layers so we can debug the model
             with less gpus."""
@@ -1377,10 +1372,7 @@ class DeepseekV2ForCausalLM(nn.Module, CudaGraphMixin):
             down_param = ('.experts.down', f'.experts.{exp_id}.down_proj', exp_id, 'down')
             expert_params_mapping += [gate_param, up_param, down_param]
 
-        num_hidden_layers = self.config.num_hidden_layers
-
-        num_nextn_predict_layers = getattr(self.config, 'num_nextn_predict_layers', 1)
-        nextn_keys = [f'.layers.{num_hidden_layers+i}' for i in range(num_nextn_predict_layers)]
+        nextn_keys = predictor_prefixes(config)
 
         params_dict = dict(self.named_parameters())
         if (getattr(config, 'quantization_config', None) or {}).get('quant_method') == 'modelslim':
@@ -1393,7 +1385,7 @@ class DeepseekV2ForCausalLM(nn.Module, CudaGraphMixin):
                 continue
             if '.layers' in name:
                 # skip nextn
-                if __skip_nextn(name, nextn_keys):
+                if name.startswith(nextn_keys):
                     continue
 
                 if __skip_layers():

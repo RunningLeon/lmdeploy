@@ -14,7 +14,7 @@ from safetensors.torch import load_file, save_file
 
 from lmdeploy.archs import autoget_backend_config
 from lmdeploy.messages import PytorchEngineConfig
-from lmdeploy.pytorch.weight_loader.model_weight_loader import ModelWeightLoader
+from lmdeploy.pytorch.weight_loader.model_weight_loader import ModelWeightLoader, record_loaded_parameters
 from lmdeploy.utils import (
     _get_runai_metadata_signature,
     configure_runai_streamer,
@@ -106,7 +106,11 @@ def test_runai_s3_metadata_and_selected_weights(tmp_path):
     with patch.dict('sys.modules', {'runai_model_streamer': fake_runai}), patch(
             'lmdeploy.pytorch.weight_loader.model_weight_loader.get_runai_s3_credentials', return_value=credentials):
         draft = _Model(draft=True)
-        ModelWeightLoader(model_dir).load_model_weights(draft)
+        observed, on_loaded = {}, Mock()
+        with record_loaded_parameters(set(), observed, on_loaded):
+            ModelWeightLoader(model_dir).load_model_weights(draft)
+        assert observed == {'mtp.x': ((4,), torch.float32)}
+        on_loaded.assert_called_once_with(draft, set())
         assert set(draft.loaded) == {'mtp.x'}
         assert draft.loaded['mtp.x'].tolist() == [0, 1, 2, 3]
         assert requested_files[-1] == [remote_files[1]]
@@ -246,6 +250,7 @@ def test_runai_extra_config_validation():
             configure_runai_streamer(bad, env={})
 
 
+@patch.dict(os.environ)  # configure_runai_streamer also writes the service-specific endpoint.
 def test_runai_s3_endpoint_does_not_override_sts(monkeypatch):
     boto3 = pytest.importorskip('boto3')
 
@@ -259,6 +264,7 @@ def test_runai_s3_endpoint_does_not_override_sts(monkeypatch):
     assert boto3.client('sts', region_name='us-east-1').meta.endpoint_url != 'https://s3.example.com'
 
 
+@patch.dict(os.environ)  # configure_runai_streamer also writes the service-specific endpoint.
 def test_runai_metadata_cache_is_endpoint_specific(tmp_path, monkeypatch):
     uri = 's3://bucket/vicuna-7b'
     monkeypatch.delenv('AWS_ENDPOINT_URL_S3', raising=False)
@@ -498,6 +504,7 @@ def test_runai_s3_credentials_pass_custom_endpoint(monkeypatch):
 
     monkeypatch.setenv('AWS_ENDPOINT_URL', 'https://s3.example.com')
     monkeypatch.delenv('RUNAI_STREAMER_S3_ENDPOINT', raising=False)
+    monkeypatch.delenv('AWS_ENDPOINT_URL_S3', raising=False)
     monkeypatch.setenv('AWS_DEFAULT_REGION', 'us-east-1')
     s3_module = ModuleType('runai_model_streamer_s3.credentials.credentials')
     s3_module.S3Credentials = S3Credentials

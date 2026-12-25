@@ -267,6 +267,7 @@ def test_version_check_while_output_rpc_is_pending(monkeypatch):
         executor.comm_buf, commands = channel()
         replies, reader = channel()
         executor.ret_bufs = [reader]
+        out_writer, executor.output_buf = channel()
         vote_reader, votes = ctx.Pipe(duplex=False)
         stack.callback(vote_reader.close)
         stack.callback(votes.close)
@@ -283,7 +284,7 @@ def test_version_check_while_output_rpc_is_pending(monkeypatch):
 
             worker = SimpleNamespace(get_outputs=get_outputs, can_reuse_weight_version=lambda version: version == 'v1')
             proc = mod.ExecutorProc(0, ctx)
-            loop = asyncio.create_task(proc._main_loop_impl(0, commands, replies, worker, votes))
+            loop = asyncio.create_task(proc._main_loop_impl(0, commands, replies, worker, out_writer, votes))
             prefetch = asyncio.create_task(executor._prefetch_outputs())
             try:
                 await asyncio.wait_for(pending.wait(), 3)
@@ -299,6 +300,7 @@ def test_version_check_while_output_rpc_is_pending(monkeypatch):
                 # Release the executor threads waiting on the next ring event.
                 commands.notifier.close()
                 reader.notifier.close()
+                executor.output_buf.notifier.close()
 
         asyncio.run(run())
 
@@ -326,3 +328,116 @@ def test_version_vote_timeout_ignores_late_reply(monkeypatch):
     finally:
         writer.close()
         reader.close()
+
+
+def _sleep_worker(rank, comm_notifier, comm_name, ret_notifier, ret_name, output_notifier,
+                  output_name, waiting, entered, resume):
+    comm = mod.SharedBuffer(rank, comm_notifier, comm_name)
+    replies = mod.SharedBuffer(-1, ret_notifier, ret_name)
+    output = mod.SharedBuffer(-1, output_notifier, output_name) if rank == 0 else None
+
+    class Worker:
+        async def get_outputs(self):
+            waiting.set()
+            return await ready.get()
+
+        async def sleep_admission_error(self, level):
+            if level == 4:
+                entered.set()
+                assert await asyncio.to_thread(resume.wait, 5)
+                return 'old admission'
+            return 'refused' if rank == 1 and level == 3 else None
+
+        async def sleep(self, level):
+            if rank == 1 and level == 3:
+                raise ValueError('offload failed')
+
+        def wakeup(self, tags):
+            if rank == 1 and tags == ['weights']:
+                raise mod.WakeConflict('weights unavailable')
+            if rank == 1 and tags is None:
+                raise RuntimeError('wake failed')
+            if output is not None and tags == ['kv_cache']:
+                ready.put_nowait({'tokens': [42]})
+
+        def get_checkpoint_engine_status(self):
+            return {'rank': rank}
+
+        def stop_test(self):
+            raise SystemExit(0)
+
+    ready = asyncio.Queue()
+    proc = object.__new__(mod.ExecutorProc)
+    try:
+        asyncio.run(proc._main_loop_impl(rank, comm, replies, Worker(), output))
+    finally:
+        for buf in (comm, replies, output):
+            if buf is not None:
+                buf.shm.close()
+
+
+def test_sleep_control_and_output_use_independent_replies():
+    ctx = mp.get_context('spawn')
+    executor = object.__new__(mod.MPExecutor)
+    executor._control = mod.ThreadPoolExecutor(max_workers=1)
+    executor.device_type = 'cuda'
+    executor.comm_buf = mod.SharedBuffer(-1, mod.Notifier(2, ctx))
+    executor.ret_bufs = [mod.SharedBuffer(0, mod.Notifier(1, ctx)) for _ in range(2)]
+    executor.output_buf = mod.SharedBuffer(0, mod.Notifier(1, ctx))
+    waiting, entered, resume = (ctx.Event() for _ in range(3))
+    children = []
+    for rank, buf in enumerate(executor.ret_bufs):
+        child = ctx.Process(target=_sleep_worker, args=(
+            rank, executor.comm_buf.notifier, executor.comm_buf.name(), buf.notifier, buf.name(),
+            executor.output_buf.notifier, executor.output_buf.name(), waiting, entered, resume))
+        child.start()
+        children.append(child)
+
+    async def scenario():
+        executor.remote_outs = asyncio.Queue()
+        prefetch = asyncio.create_task(executor._prefetch_outputs())
+        try:
+            assert await asyncio.to_thread(waiting.wait, 15)
+            assert await executor.sleep_admission_error(1) == [None, None]
+            assert await executor.sleep_admission_error(3) == [None, 'refused']
+            # The cancelled request still owns every unread rank reply. A sync
+            # status query and a fresh async admission must each get their own.
+            delayed = asyncio.create_task(executor.sleep_admission_error(4))
+            assert await asyncio.to_thread(entered.wait, 5)
+            delayed.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await delayed
+            status = asyncio.create_task(asyncio.to_thread(executor.get_checkpoint_engine_status))
+            retry = asyncio.create_task(executor.sleep_admission_error(1))
+            await asyncio.sleep(.05)
+            assert not status.done() and not retry.done()
+            resume.set()
+            assert await status == [{'rank': 0}, {'rank': 1}]
+            assert await retry == [None, None]
+            assert executor.remote_outs.empty()
+            with pytest.raises(RuntimeError, match='rank 1: offload failed'):
+                await executor.sleep(3)
+            await executor.sleep(1)
+            with pytest.raises(mod.WakeConflict, match='rank 1: weights unavailable'):
+                await asyncio.to_thread(executor.wakeup, ['weights'])
+            with pytest.raises(RuntimeError, match='rank 1: wake failed') as err:
+                await asyncio.to_thread(executor.wakeup)
+            assert type(err.value) is RuntimeError
+            await asyncio.to_thread(executor.wakeup, ['kv_cache'])
+            assert await executor.get_output_async() == {'tokens': [42]}
+            assert executor.remote_outs.empty()
+        finally:
+            prefetch.cancel()
+            await asyncio.gather(prefetch, return_exceptions=True)
+            executor.output_buf.notifier.close()
+            await executor.collective_rpc_async('stop_test', return_mask=0)
+
+    try:
+        asyncio.run(asyncio.wait_for(scenario(), 25))
+    finally:
+        executor._control.shutdown()
+        for child in children:
+            child.join(timeout=5)
+            assert child.exitcode == 0
+        for buf in (executor.comm_buf, *executor.ret_bufs, executor.output_buf):
+            buf.close()

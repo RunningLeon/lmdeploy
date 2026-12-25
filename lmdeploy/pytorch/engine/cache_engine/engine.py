@@ -2,6 +2,7 @@
 # modify from: https://github.com/vllm-project/vllm
 import json
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from types import MappingProxyType
 
 import torch
@@ -66,6 +67,7 @@ class CacheEngine:
         cache_stream: torch.cuda.Stream | None = None,
         *,
         block_cache_plan: BlockCachePlan,
+        gpu_allocation_context=None,
     ) -> None:
         self.rank = rank
         self.tp_rank = tp_rank
@@ -78,7 +80,8 @@ class CacheEngine:
         self.block_cache_plan = block_cache_plan
 
         # Initialize the cache.
-        self.local_gpu_cache = self.allocate_gpu_cache()
+        with gpu_allocation_context if gpu_allocation_context is not None else nullcontext():
+            self.local_gpu_cache = self.allocate_gpu_cache()
         self.local_cpu_cache = self.allocate_cpu_cache()
         self._build_swap_pairs()
         self._build_block_copy()

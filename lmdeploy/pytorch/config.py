@@ -2,6 +2,7 @@
 import enum
 import re
 from collections.abc import Callable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field
 from math import gcd
 from typing import Any, Literal
@@ -791,6 +792,10 @@ class ModelConfig:
         if hf_overrides is not None:
             logger.warning(f'Overriding HF config with {hf_overrides}')
             fp32_lm_head = hf_overrides.get('fp32_lm_head', False)
+            if ('quantization_config' in hf_overrides
+                    or 'quantization_config' in (hf_overrides.get('text_config') or {})):
+                from lmdeploy.pytorch.models.checkpoint_schema import checkpoint_quantization
+                model_config.hf_config._refit_source_quant = deepcopy(checkpoint_quantization(model_config.hf_config))
             override_hf_config(model_config.hf_config, hf_overrides)
 
         if online_dspark:

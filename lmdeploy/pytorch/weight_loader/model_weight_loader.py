@@ -4,7 +4,10 @@ import json
 import os
 import os.path as osp
 import threading
+from collections.abc import Callable
 from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 
 import numpy as np
 import torch
@@ -39,6 +42,27 @@ def _runai_option_environment(config):
                     os.environ[env_key] = value
 
 
+@dataclass
+class LoadRecord:
+    written: set[int]
+    schema: dict[str, tuple[tuple, torch.dtype]] | None
+    on_loaded: Callable[[torch.nn.Module, set[int]], None] | None
+
+
+_loaded_parameters: ContextVar[LoadRecord | None] = ContextVar('loaded_parameters', default=None)
+
+
+@contextmanager
+def record_loaded_parameters(written, schema=None, on_loaded=None):
+    """Record destinations without retaining Parameters or their
+    allocations."""
+    token = _loaded_parameters.set(LoadRecord(written, schema, on_loaded))
+    try:
+        yield
+    finally:
+        _loaded_parameters.reset(token)
+
+
 def load_weight(param: torch.nn.Parameter, loaded_weight: torch.Tensor, **kwargs):
     """Load weight."""
     if hasattr(param, 'weight_loader'):
@@ -46,6 +70,9 @@ def load_weight(param: torch.nn.Parameter, loaded_weight: torch.Tensor, **kwargs
     else:
         assert len(kwargs) == 0
         default_weight_loader(param, loaded_weight)
+    record = _loaded_parameters.get()
+    if record is not None:
+        record.written.add(id(param))
 
 
 def default_weight_loader(param: torch.nn.Parameter, loaded_weight: torch.Tensor):
@@ -189,6 +216,30 @@ class ModelWeightLoader:
             new_name = rename_func(name)
             yield new_name, param
 
+    @staticmethod
+    def dummy_prefixes(model):
+        return tuple(f'{name}.' for name, mod in model.named_modules() if getattr(mod, '_is_dummy_mod', False))
+
+    @classmethod
+    def weights_for_model(cls, weights, model, dummy_prefixes):
+        """Use the same name mapping and dummy-module projection on disk and
+        live updates."""
+        renamed = cls._rename_weights_iterator(weights, model)
+        return cls._skip_dummy_iterator(renamed, dummy_prefixes) if dummy_prefixes else renamed
+
+    def _load_into_model(self, weights, model, dummy_prefix):
+        record = _loaded_parameters.get()
+
+        def inventory(iterator, schema):
+            # Record the original wire metadata before local renames and dummy filtering.
+            for name, tensor in iterator:
+                schema[name] = (tuple(tensor.shape), tensor.dtype)
+                yield name, tensor
+
+        if record is not None and record.schema is not None:
+            weights = inventory(weights, record.schema)
+        model.load_weights(self.weights_for_model(weights, model, dummy_prefix))
+
     def load_model_weights(
         self,
         model: torch.nn.Module,
@@ -202,26 +253,19 @@ class ModelWeightLoader:
             if get_runai_model_uri(self.model_path) != self._runai_uri:
                 raise ValueError(f'Run:ai metadata cache source changed: {self.model_path}')
             self._load_runai_weights(model, device, runai_config or {})
-            return
-        paths = self._shard_paths
-        _, rank = get_world_rank()
-        disable_tqdm = rank != 0
+        else:
+            _, rank = get_world_rank()
+            dummy_prefix = self.dummy_prefixes(model)
+            paths = sorted(self._shard_paths)
+            if _envs.random_load_weight:
+                np.random.shuffle(paths)
+            for path in tqdm(paths, desc='Loading weights from safetensors', disable=rank != 0):
+                self._load_into_model(self._get_weights_iterator(path), model, dummy_prefix)
 
-        # get dummy prefix
-        dummy_prefix = []
-        for name, mod in model.named_modules():
-            if getattr(mod, '_is_dummy_mod', False):
-                dummy_prefix.append(f'{name}.')
-
-        paths = sorted(paths)
-        if _envs.random_load_weight:
-            np.random.shuffle(paths)
-        for path in tqdm(paths, desc='Loading weights from safetensors', disable=disable_tqdm):
-            weights_iterator = self._get_weights_iterator(path)
-            weights_iterator = self._rename_weights_iterator(weights_iterator, model)
-            if len(dummy_prefix) > 0:
-                weights_iterator = self._skip_dummy_iterator(weights_iterator, dummy_prefix)
-            model.load_weights(weights_iterator)
+        record = _loaded_parameters.get()
+        if record is not None and record.on_loaded is not None:
+            record.on_loaded(model, record.written)
+            record.written.clear()
         if device is not None:
             model.to(device)
 
@@ -262,7 +306,7 @@ class ModelWeightLoader:
         distributed = runai_config.get('distributed', False)
         if distributed and (device is None or torch.device(device).type != 'cuda'):
             raise ValueError('Run:ai distributed loading requires a CUDA model device.')
-        dummy_prefix = [f'{name}.' for name, mod in model.named_modules() if getattr(mod, '_is_dummy_mod', False)]
+        dummy_prefix = self.dummy_prefixes(model)
         # Collective reads require every rank to submit files in the same order.
         if _envs.random_load_weight and not distributed:
             np.random.shuffle(files)
@@ -284,10 +328,7 @@ class ModelWeightLoader:
                 weights_iterator = streamer.get_tensors()
                 if self._prefix is not None:
                     weights_iterator = ((f'{self._prefix}{name}', param) for name, param in weights_iterator)
-                weights_iterator = self._rename_weights_iterator(weights_iterator, model)
-                if dummy_prefix:
-                    weights_iterator = self._skip_dummy_iterator(weights_iterator, dummy_prefix)
-                model.load_weights(weights_iterator)
+                self._load_into_model(weights_iterator, model, dummy_prefix)
             except Exception as exc:
                 if self._is_sharded:
                     detail = 'check that the safetensors index matches the shard objects and model weights'
@@ -295,8 +336,6 @@ class ModelWeightLoader:
                     detail = f'expected {files[0]} to exist and contain the model weights'
                 raise RuntimeError(f'Failed to load S3 safetensors for {self._runai_uri}; {detail}.') from exc
             logger.info('Run:ai processed %d checkpoint bytes from %d files.', streamer.total_size, len(files))
-        if device is not None:
-            model.to(device)
 
 
 @torch.inference_mode()

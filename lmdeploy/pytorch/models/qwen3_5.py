@@ -44,6 +44,7 @@ from .qwen2_5_vl import Qwen2_5_VisionRotaryEmbedding as Qwen3_5VisionRotaryEmbe
 from .qwen2_5_vl import Qwen2_5_VLVisionAttention as Qwen3_5VisionAttention
 from .qwen3_vl import Qwen3VLInputProcessor as Qwen3_5InputProcessor
 from .qwen3_vl import Qwen3VLVisionPatchEmbed as Qwen3_5VisionPatchEmbed
+from .qwen_checkpoint import MTP_PREFIX, target_schema
 from .utils.cudagraph import PiecewiseCudaGraphMixin
 from .utils.model import DeployModelMixinV1, vlm_model
 
@@ -306,6 +307,16 @@ class Qwen3_5VisionModel(nn.Module):
         return hidden_states
 
 
+def _fully_reloaded_mlp_names(mlp, prefix):
+    from lmdeploy.pytorch.nn.linear.default import BaseLinear, MergedBaseLinear
+
+    if type(mlp) is Qwen3_5MLP:
+        if type(mlp.gate_up_proj) is MergedBaseLinear:
+            yield f'{prefix}.gate_up_proj.weight'
+        if type(mlp.down_proj) is BaseLinear:
+            yield f'{prefix}.down_proj.weight'
+
+
 class Qwen3_5MLP(nn.Module):
     """mlp."""
 
@@ -464,6 +475,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             self.A_log_exp = -self.A_log.float().exp()
 
         return self.A_log_exp
+
+    def process_weights_after_loading(self):
+        if self.A_log_exp is not None:
+            # Captured graphs still read this allocation after a live refit.
+            torch.exp(self.A_log.float(), out=self.A_log_exp).neg_()
 
     def make_params(self, num_v_heads: int, device: torch.device | None):
         tp, _ = get_tp_world_rank()
@@ -1039,6 +1055,14 @@ class Qwen3_5Model(nn.Module):
 class Qwen3_5ForConditionalGeneration(nn.Module, DeployModelMixinV1, PiecewiseCudaGraphMixin):
     """ModelForCausalLM."""
 
+    get_checkpoint_weight_schema = target_schema
+
+    def fully_reloaded_parameter_names(self) -> Iterable[str]:
+        # Other roots can subclass this model but replace its loader.
+        if type(self) is Qwen3_5ForConditionalGeneration:
+            for i, layer in enumerate(self.model.language_model.layers):
+                yield from _fully_reloaded_mlp_names(layer.mlp, f'model.language_model.layers.{i}.mlp')
+
     packed_modules_mapping = {
         'qkv_proj': [
             'q_proj',
@@ -1291,7 +1315,7 @@ class Qwen3_5ForConditionalGeneration(nn.Module, DeployModelMixinV1, PiecewiseCu
             if __skip_layers(name):
                 continue
 
-            if 'mtp.' in name:
+            if name.startswith(MTP_PREFIX):
                 continue
             if 'rotary_emb.inv_freq' in name:
                 continue

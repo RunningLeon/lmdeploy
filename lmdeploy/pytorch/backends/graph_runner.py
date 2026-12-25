@@ -76,6 +76,10 @@ class GraphRunner:
         """Model input overrides for each decode warmup bucket."""
         return ({},)
 
+    def capture_snapshot(self):
+        """Opaque runners cannot certify a reusable capture."""
+        return None
+
     def get_model(self):
         """Get model."""
         return self.model

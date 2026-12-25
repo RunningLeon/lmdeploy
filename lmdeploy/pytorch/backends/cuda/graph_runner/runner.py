@@ -316,12 +316,28 @@ class CUDAGraphRunner(GraphRunner):
             context=context,
         )
 
-    def reset(self):
-        """Remove all graphs to prevent hanging on exit."""
+    def capture_snapshot(self):
+        if self._piecewise_graph_manager is not None or not self._full_graph_runners:
+            return None
+        graphs = {key: single.capture_snapshot() for key, single in self._full_graph_runners.items()}
+        return graphs if all(snapshot is not None for snapshot in graphs.values()) else None
+
+    def retire_graphs(self):
+        """Release graph consumers without retiring their collective
+        resources."""
         super().reset()
         self._full_graph_runners.clear()
         if self._piecewise_graph_manager is not None:
             self._piecewise_graph_manager.reset()
+
+    def reset(self):
+        """Remove all graphs to prevent hanging on exit."""
+        self.retire_graphs()
+        self.release_communication()
+
+    @staticmethod
+    def release_communication():
+        """Release the process-wide buffer after all graph consumers retire."""
         _destroy_deepep_buffer()
 
     def update_inputs(self, inputs):

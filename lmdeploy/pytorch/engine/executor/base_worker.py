@@ -156,6 +156,9 @@ class WorkerWrapperBase:
         """Check the committed Store version on this worker."""
         return self.model_agent.can_reuse_weight_version(weight_version)
 
+    async def sleep_admission_error(self, level: int):
+        return await self.model_agent.distributed_sleep_admission_error(level)
+
     async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
         if weight_version is None:

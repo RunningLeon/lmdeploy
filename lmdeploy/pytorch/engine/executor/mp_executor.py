@@ -20,6 +20,7 @@ import torch.multiprocessing as mp
 
 from lmdeploy.pytorch.backends.selector import init_backend
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, DistConfig, MiscConfig, ModelConfig, SpecDecodeConfig
+from lmdeploy.pytorch.weight_sync.sleep_wakeup import WakeConflict
 from lmdeploy.utils import get_logger, try_import_deeplink
 
 from .base import ExecutorBase, _WorkerCachePlanSizes
@@ -29,6 +30,15 @@ from .dist_utils import find_available_port, setup_master_addr
 logger = get_logger('lmdeploy')
 
 _VERSION_VOTE_TIMEOUT = 30.0
+_SLEEP_CONTROL = frozenset(('sleep_admission_error', 'sleep', 'wakeup'))
+
+
+def _check_control_replies(method, replies):
+    for rank, (kind, message) in enumerate(replies):
+        if kind is not None:
+            exc = WakeConflict if kind == 'WakeConflict' else RuntimeError
+            raise exc(f'MP {method} rank {rank}: {message}')
+    return [value for _, value in replies]
 
 # 1m shared memory
 SHARED_BLOCK_SIZE = 1 << 20
@@ -282,6 +292,7 @@ class MPExecutor(ExecutorBase):
                          trust_remote_code=trust_remote_code)
 
         # initialize processes.
+        self._control = ThreadPoolExecutor(max_workers=1, thread_name_prefix='mp-control')
         self.setup_master_addr()
         mp_ctx = mp.get_context('spawn')
         self.mp_ctx = mp_ctx
@@ -294,6 +305,8 @@ class MPExecutor(ExecutorBase):
         self.ret_bufs: list[SharedBuffer] = []
         self._version_readers = []
         self._version_checks = ThreadPoolExecutor(max_workers=1, thread_name_prefix='mp-version-check')
+        output_notifier = Notifier(1, mp_ctx)
+        self.output_buf = SharedBuffer(0, notifier=output_notifier)
         for proc_id in range(self.world_size):
             proc = ExecutorProc(proc_id=proc_id, mp_ctx=mp_ctx)
 
@@ -308,6 +321,8 @@ class MPExecutor(ExecutorBase):
                        comm_buf_name=self.comm_buf_name,
                        ret_notifier=ret_notifier,
                        ret_buf_name=ret_buf.name(),
+                       output_notifier=output_notifier if proc_id == 0 else None,
+                       output_buf_name=self.output_buf.name() if proc_id == 0 else None,
                        model_path=model_path,
                        model_config=model_config,
                        cache_config=cache_config,
@@ -342,27 +357,18 @@ class MPExecutor(ExecutorBase):
         """Collective rpc."""
         if method == 'can_reuse_weight_version':
             raise ValueError('Use can_reuse_weight_version() for dedicated worker votes')
-        if args is None:
-            args = list()
-        if kwargs is None:
-            kwargs = dict()
-        return_mask &= receiver_mask
-        self.comm_buf.send(
-            dict(
-                method=method,
-                args=args,
-                kwargs=kwargs,
-                return_mask=return_mask,
-            ),
-            receiver_mask=receiver_mask,
-        )
+        ret = return_mask & receiver_mask
+        message = dict(method=method, args=args or (), kwargs=kwargs or {}, return_mask=ret)
+        if ret:
+            return self._control.submit(self._request_reply, message, receiver_mask).result()
+        self.comm_buf.send(message, receiver_mask=receiver_mask)
 
-        if return_mask:
-            outputs = [None] * len(self.ret_bufs)
-            for proc_id, ret_buf in enumerate(self.ret_bufs):
-                if bool(return_mask & (1 << proc_id)):
-                    outputs[proc_id] = ret_buf.receive()
-            return outputs
+    def _request_reply(self, message, receiver_mask):
+        # Reply slots carry no request ID: one owner must send and drain *all*
+        # selected ranks before another synchronous or asynchronous RPC starts.
+        self.comm_buf.send(message, receiver_mask=receiver_mask)
+        return [buf.receive() if message['return_mask'] & (1 << rank) else None
+                for rank, buf in enumerate(self.ret_bufs)]
 
     async def collective_rpc_async(self,
                                    method: str,
@@ -370,29 +376,14 @@ class MPExecutor(ExecutorBase):
                                    kwargs: dict[str, Any] = None,
                                    receiver_mask: int = 0xff,
                                    return_mask: int = 0xff):
-        """Collective rpc."""
         if method == 'can_reuse_weight_version':
             raise ValueError('Use can_reuse_weight_version() for dedicated worker votes')
-        if args is None:
-            args = list()
-        if kwargs is None:
-            kwargs = dict()
-        await self.comm_buf.send_async(
-            dict(
-                method=method,
-                args=args,
-                kwargs=kwargs,
-                return_mask=return_mask,
-            ),
-            receiver_mask=receiver_mask,
-        )
-
-        if return_mask:
-            outputs = [None] * len(self.ret_bufs)
-            for proc_id, ret_buf in enumerate(self.ret_bufs):
-                if bool(return_mask & (1 << proc_id)):
-                    outputs[proc_id] = await ret_buf.receive_async()
-            return outputs
+        ret = return_mask & receiver_mask
+        message = dict(method=method, args=args or (), kwargs=kwargs or {}, return_mask=ret)
+        if ret:
+            # Cancelling the asyncio waiter cannot interrupt a running transaction.
+            return await asyncio.wrap_future(self._control.submit(self._request_reply, message, receiver_mask))
+        await self.comm_buf.send_async(message, receiver_mask=receiver_mask)
 
     def download_models(self):
         """Download model."""
@@ -478,19 +469,27 @@ class MPExecutor(ExecutorBase):
                 raise TimeoutError(f'MP worker {rank} timed out checking the Store weight version')
         return unanimous
 
+    async def sleep_admission_error(self, level: int):
+        if level == 2 and self.device_type == 'cuda':
+            return ['CUDA level-2 sleep requires a full weight update on the Ray executor; use level 1 instead.']
+        return await self._sleep_control('sleep_admission_error', level)
+
     async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
-        args = (level, ) if weight_version is None else (level, weight_version)
-        await self.collective_rpc_async('sleep', args=args, return_mask=0)
+        await self._sleep_control('sleep', level, *((weight_version,) if weight_version is not None else ()))
+
+    async def _sleep_control(self, method, *args):
+        replies = await self.collective_rpc_async(method, args=args)
+        return _check_control_replies(method, replies)
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
-        return_mask = 0xff if tags is None or 'kv_cache' in tags else 0
-        self.collective_rpc('wakeup', args=(tags, ), return_mask=return_mask)
+        _check_control_replies('wakeup', self.collective_rpc('wakeup', args=(tags, )))
 
     async def _prefetch_outputs(self):
         while True:
-            out = (await self.collective_rpc_async('get_outputs', receiver_mask=1, return_mask=1))[0]
+            await self.collective_rpc_async('get_outputs', receiver_mask=1, return_mask=0)
+            out = await self.output_buf.receive_async()
             self.remote_outs.put_nowait(out)
 
     def start(self, forward_event: asyncio.Event):
@@ -534,10 +533,16 @@ class MPExecutor(ExecutorBase):
         for proc in self.procs:
             proc.join()
 
+        # Workers are gone; unblock a pending send/read before unmapping its slots.
+        self.comm_buf.notifier.close()
+        for buf in self.ret_bufs:
+            buf.notifier.close()
+        self._control.shutdown(wait=True, cancel_futures=True)
         self.comm_buf.close()
         self._version_checks.shutdown(cancel_futures=True)
         for reader in self._version_readers:
             reader.close()
+        self.output_buf.close()
         for ret_buf in self.ret_bufs:
             ret_buf.close()
 
@@ -618,6 +623,8 @@ class ExecutorProc:
         ret_notifier: Any,
         ret_buf_name: str,
         version_writer: Any,
+        output_notifier: Any,
+        output_buf_name: str | None,
         model_path: str,
         model_config: ModelConfig,
         cache_config: CacheConfig,
@@ -656,11 +663,15 @@ class ExecutorProc:
         worker.init_process_group(proc_id)
         comm_buf = SharedBuffer(proc_id, notifier=comm_notifier, name=comm_buf_name)
         ret_buf = SharedBuffer(-1, notifier=ret_notifier, name=ret_buf_name)
+        output_buf = (SharedBuffer(-1, notifier=output_notifier, name=output_buf_name)
+                      if output_buf_name is not None else None)
         event_loop = asyncio.new_event_loop()
         asyncio.set_event_loop(event_loop)
         destroy_pg = worker.world_size > 1
         try:
-            event_loop.run_until_complete(self._main_loop_impl(proc_id, comm_buf, ret_buf, worker, version_writer))
+            event_loop.run_until_complete(
+                self._main_loop_impl(proc_id, comm_buf=comm_buf, ret_buf=ret_buf, worker=worker,
+                                     output_buf=output_buf, version_writer=version_writer))
         except asyncio.CancelledError:
             logger.warning(f'Proc[{proc_id}] main loop cancelled.')
             destroy_pg = False
@@ -681,6 +692,8 @@ class ExecutorProc:
             comm_buf.close()
             ret_buf.close()
             version_writer.close()
+            if output_buf is not None:
+                output_buf.close()
             if dist.is_initialized() and destroy_pg:
                 dist.destroy_process_group()
 
@@ -691,7 +704,7 @@ class ExecutorProc:
             await ret_buf.send_async(ret)
 
     async def _main_loop_impl(self, proc_id: int, comm_buf: SharedBuffer, ret_buf: SharedBuffer,
-                              worker: MPWorkerWrapper, version_writer):
+                              worker: MPWorkerWrapper, output_buf: SharedBuffer | None = None, version_writer=None):
         """Main loop."""
         proc_mask = 1 << proc_id
         event_loop = asyncio.get_event_loop()
@@ -713,6 +726,17 @@ class ExecutorProc:
             if 'version_vote_id' in command:
                 assert method == 'can_reuse_weight_version' and return_mask == 0 and not call_async
                 version_writer.send((command['version_vote_id'], func(*args, **kwargs)))
+            elif method == 'get_outputs' and output_buf is not None:
+                event_loop.create_task(self._task_wrapper(func, args, kwargs, True, output_buf))
+            elif method in _SLEEP_CONTROL:
+                try:
+                    value = await func(*args, **kwargs) if call_async else func(*args, **kwargs)
+                    reply = (None, value)
+                except Exception as exc:
+                    kind = 'WakeConflict' if isinstance(exc, WakeConflict) else type(exc).__name__
+                    reply = (kind, str(exc))
+                if need_return:
+                    await ret_buf.send_async(reply)
             elif call_async:
                 event_loop.create_task(self._task_wrapper(func, args, kwargs, need_return, ret_buf))
             else:

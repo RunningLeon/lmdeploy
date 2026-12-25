@@ -230,7 +230,7 @@ class SpecModelAgent(BaseSpecModelAgent):
             )
             return self.block_cache_plan.logical_block_nbytes
 
-    def build_cache_engine(self, cache_stream: torch.cuda.Stream):
+    def build_cache_engine(self, cache_stream: torch.cuda.Stream, *, gpu_allocation_context=None):
         """Build cache engine."""
         if self.cache_config is not None:
             with self.draft_context():
@@ -239,7 +239,8 @@ class SpecModelAgent(BaseSpecModelAgent):
                                                 rank=0 if draft_tp == 1 else self.dist_ctx.rank,
                                                 tp_rank=self.draft_dist_ctx.attn_tp_group.rank,
                                                 cache_stream=cache_stream,
-                                                block_cache_plan=self.block_cache_plan)
+                                                block_cache_plan=self.block_cache_plan,
+                                                gpu_allocation_context=gpu_allocation_context)
 
     def _build_dp_meta_from_main(self, input_ids: torch.Tensor, dp_meta: DPMeta | None):
         """Build DP meta for draft inputs after MTP input shifting."""
@@ -720,7 +721,19 @@ class SpecModelAgent(BaseSpecModelAgent):
                                      target_hidden_size=self.model_config.hidden_size)
                 self._build_warmup_dp_meta(inputs)
                 self._forward_impl(inputs)
+                # Later GLM MTP steps reuse the seed's DSA indices. Capture that
+                # single-token branch before recording the sleep graph bindings.
+                if self.num_spec_tokens > 1 and getattr(self.get_model(), 'uses_dsa_topk_buffer', False):
+                    inputs.model_metas = [dict(meta or {}, skip_topk=True)
+                                          for meta in inputs.model_metas or [None] * batch_size]
+                    self._forward_impl(inputs)
                 torch.cuda.synchronize()
+
+    def retire_for_sleep(self):
+        """Drop only draft-local consumers; communication is released once by
+        the target group."""
+        with self.draft_context():
+            self.proposer.model.retire_graphs()
 
     def reset_graph_runner(self):
         """Reset graph runner."""
@@ -735,4 +748,5 @@ class SpecModelAgent(BaseSpecModelAgent):
 
     def get_model(self):
         """Get model."""
-        return self.proposer.model.get_model()
+        model = self.proposer.model
+        return model if isinstance(model, torch.nn.Module) or model is None else model.get_model()

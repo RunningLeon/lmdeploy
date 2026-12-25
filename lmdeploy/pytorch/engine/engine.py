@@ -5,13 +5,19 @@ import gc
 import os
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 import torch
 
-from lmdeploy.messages import PytorchEngineConfig, RequestMetrics, ResponseType, SpeculativeConfig
+from lmdeploy.messages import (
+    PytorchEngineConfig,
+    RequestMetrics,
+    ResponseType,
+    SpeculativeConfig,
+)
 from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.disagg.conn.engine_conn import EngineP2PConnection
@@ -20,6 +26,7 @@ from lmdeploy.pytorch.disagg.conn.protocol import (
     DistServeDropConnectionRequest,
     DistServeInitRequest,
 )
+from lmdeploy.pytorch.weight_sync.sleep_wakeup import validate_sleep_transition
 from lmdeploy.utils import configure_runai_streamer, get_logger, get_model, is_runai_model
 
 from ..adapter.adapter import AdapterManager
@@ -102,6 +109,14 @@ def _validate_runai_speculative_loading(specdecode_config, dist_config, empty_in
         raise ValueError('Run:ai 0.17.0 S3 draft loading requires every target TP rank to participate; '
                          'a TP=1 draft with target TP>1 loads only on the leader and can deadlock. '
                          'Use target TP=1 or a draft method that loads on all target ranks.')
+
+
+@dataclass
+class _SleepReservation:
+    level: int
+    ticket: str
+    voted: asyncio.Event = field(default_factory=asyncio.Event)
+    released: bool = False
 
 
 class Engine(EngineBase):
@@ -257,9 +272,11 @@ class Engine(EngineBase):
         self.req_manager = self._bind_request_manager()
         # Empty init deliberately omits weights and KV cache readiness. Keep
         # internal requests blocked until both resources have been completed.
+        self._initial_offload_pending = self.misc_config.empty_init
         self._sleeping_tags = _SLEEPING_TAGS.copy() if self.misc_config.empty_init else set()
         if self._sleeping_tags:
             self._block_new_inputs()
+        self._ipc_updates: set[tuple] = set()
         self._weights_update_lock: asyncio.Lock | None = None
         self._multimodal_session_trim_count = max(0, _envs.multimodal_session_trim_count)
         self._multimodal_session_end_count = 0
@@ -734,12 +751,26 @@ class Engine(EngineBase):
 
     async def update_weights_from_ipc(self, request: Any, reject_reason: str | None = None):
         """Receive weights through checkpoint-engine CUDA IPC."""
-        return await self._run_weights_update(self.executor.update_weights_from_ipc,
-                                              request, reject_reason)
+        # Only one consumer may use a live sender's socket table. A new
+        # ParameterServer can legitimately reuse the same addresses after completion.
+        sockets = tuple(sorted(request.zmq_handles.items()))
+        if sockets in self._ipc_updates:
+            return False, 'Checkpoint-engine IPC update already in progress for these sockets.'
+        self._ipc_updates.add(sockets)
+
+        async def receive():
+            try:
+                return await self._run_weights_update(self.executor.update_weights_from_ipc, request, reject_reason)
+            finally:
+                self._ipc_updates.remove(sockets)
+
+        # A disconnected caller must not release socket ownership while the workers drain.
+        return await asyncio.shield(receive())
 
     def complete_weights_update(self):
         """Record successful initialization/update without waking KV cache."""
-        self._sleeping_tags.discard('weights')
+        if 'weights' in self._sleeping_tags:
+            self._mark_awake(['weights'])
 
     async def init_weights_update_group(self, request: Any):
         """Init disaggregated weights-update process group."""
@@ -793,10 +824,69 @@ class Engine(EngineBase):
         """Check whether the executor can reuse the requested Store version."""
         return await self.executor.can_reuse_weight_version(weight_version)
 
-    async def sleep(self, level: int = 1, weight_version: str | None = None):
-        """Sleep."""
+    # During the vote/offload the reservation cannot be spent or cancelled by another RPC.
+    _sleep_busy = object()
+    _sleep_reservation = None
+
+    async def reserve_sleep(self, level: int, ticket: str):
+        """Reserve the sleep transition across the asynchronous rank vote."""
         if error := await self.get_sleep_error(level):
-            raise ValueError(error)
+            return error
+        if self._sleep_reservation is not None:
+            return 'A sleep transition is already in progress'
+        try:
+            validate_sleep_transition(level, self._sleeping_tags, self._initial_offload_pending)
+        except ValueError as exc:
+            return str(exc)
+        reservation = _SleepReservation(level, ticket)
+        self._sleep_reservation = reservation
+        try:
+            errors = await self.executor.sleep_admission_error(level)
+            error = next((error for error in errors if error), None)
+            if error or reservation.released:
+                self._sleep_reservation = None
+                return error or 'Sleep reservation was released'
+        except BaseException:
+            self._sleep_reservation = None
+            raise
+        finally:
+            reservation.voted.set()
+
+    async def release_sleep_reservation(self, ticket: str) -> bool:
+        """Return True only when this ticket was positively identified as
+        unconsumed."""
+        reservation = self._sleep_reservation
+        if isinstance(reservation, _SleepReservation) and reservation.ticket == ticket:
+            reservation.released = True
+            # Do not admit a competing collective while the previous vote is still running.
+            await reservation.voted.wait()
+            if self._sleep_reservation is reservation:
+                self._sleep_reservation = None
+            return True
+        return False
+
+    async def sleep(self, level: int = 1, ticket: str | None = None, *, weight_version: str | None = None):
+        if ticket is None:
+            ticket = uuid4().hex
+            if error := await self.reserve_sleep(level, ticket):
+                raise ValueError(error)
+        reservation = self._sleep_reservation
+        if (not isinstance(reservation, _SleepReservation) or not reservation.voted.is_set()
+                or reservation.released or reservation.level != level or reservation.ticket != ticket):
+            raise ValueError('Invalid sleep reservation')
+        self._sleep_reservation = self._sleep_busy
+        try:
+            await self._offload(level, **({'weight_version': weight_version} if weight_version is not None else {}))
+        finally:
+            self._sleep_reservation = None
+
+    async def _offload(self, level, weight_version=None):
+        self._initial_offload_pending = False
+        if self._sleeping_tags:
+            # Cold startup has neither live sessions nor scheduler KV to invalidate.
+            await self.executor.sleep(level,
+                **({'weight_version': weight_version} if weight_version is not None else {}))
+            return
         logger.info('PyTorch engine sleep requested: level=%s.', level)
         previous_tags = self._sleeping_tags.copy()
         newly_blocked = {kind for kind in _INPUT_REQUEST_TYPES if not self.req_manager.is_request_blocked(kind)}
@@ -836,14 +926,19 @@ class Engine(EngineBase):
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
-        wakeup_tags = tags
+        if self._sleep_reservation:
+            raise ValueError('A sleep transition is already in progress')
         logger.info('PyTorch engine wakeup requested: tags=%s, sleeping_tags=%s.',
-                    wakeup_tags, sorted(self._sleeping_tags))
-        self.executor.wakeup(wakeup_tags)
-        if wakeup_tags is None:
+                    tags, sorted(self._sleeping_tags))
+        self.executor.wakeup(tags)
+        self._mark_awake(tags)
+
+    def _mark_awake(self, tags: list[str] | None):
+        # KV wake and the successful weight receipt can reach the driver in either order.
+        if tags is None:
             self._sleeping_tags.clear()
         else:
-            self._sleeping_tags.difference_update(wakeup_tags)
+            self._sleeping_tags.difference_update(tags)
         # The engine would resume only when all sleep tags have been cleared.
         if not self._sleeping_tags:
             # enable ADD_MESSAGE and ADD_SESSION

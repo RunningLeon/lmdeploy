@@ -31,12 +31,15 @@ class BatchedLinear(torch.nn.Module):
     def process_weights_after_loading(self):
         """Pack after backend weight updates; preserve individual
         parameters."""
-        self._weight = None
         if all(type(p) is BaseLinear and p.colwise and not p.all_reduce
                and p.tp_mode != TPMode.DP_TP and p.bias is None
                and p.weight.is_cuda and p.weight.dtype == torch.bfloat16
                and p.impl.supports_batched for p in self.projections):
-            self._weight = torch.stack([p.get_unquantized_weight(torch.bfloat16) for p in self.projections])
+            # Refit the buffer already referenced by captured decode graphs.
+            weights = [p.get_unquantized_weight(torch.bfloat16) for p in self.projections]
+            self._weight = torch.stack(weights, out=self._weight)
+        else:
+            self._weight = None
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """Project concatenated inputs, retaining the original LoRA path."""

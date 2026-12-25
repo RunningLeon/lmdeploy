@@ -14,6 +14,7 @@ from lmdeploy.pytorch.nn.gated_delta import GatedDeltaMetaBuilder
 from lmdeploy.pytorch.nn.moe import build_fused_moe
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
+from .checkpoint_schema import packed_expert_parts
 from .interns1_pro_time_series import InternS1ProTimeSeriesModel
 from .patch import add_prefix, get_build_model_context
 from .qwen3_5 import (
@@ -24,9 +25,11 @@ from .qwen3_5 import (
     Qwen3_5MLP,
     Qwen3_5Model,
     Qwen3_5TextModel,
+    _fully_reloaded_mlp_names,
 )
 from .qwen3_5 import Qwen3_5VisionModel as Qwen3_5MoeVisionModel
 from .qwen3_vl import Qwen3VLInputProcessor as Qwen3_5MoeInputProcessor
+from .qwen_checkpoint import MTP_PREFIX, skipped_timeseries_input, split_expert_key
 
 
 class Qwen3_5MoeTopKRouter(nn.Module):
@@ -244,8 +247,47 @@ class Qwen3_5MoeModel(Qwen3_5Model):
         if hasattr(config, 'ts_config'):
             self.time_series = InternS1ProTimeSeriesModel(config.ts_config, dtype=dtype, device=device)
 
+def _fully_reloaded_expert_names(block, prefix):
+    """A full export fills each local expert slot, not necessarily every
+    backend layout."""
+    from lmdeploy.pytorch.nn.moe.blocked_fp8 import LinearWeightsBlockedF8
+    from lmdeploy.pytorch.nn.moe.default import LinearWeights
+
+    for name in ('gate_up', 'down'):
+        layer = getattr(block.experts, name, None)
+        if type(layer) not in (LinearWeights, LinearWeightsBlockedF8) or layer.expert_id_mapper is not None:
+            continue
+        # Padding/sentinel experts have no corresponding training input.
+        ids = layer.expert_list
+        if ids is None:
+            if layer.weight.size(0) != block.num_experts:
+                continue
+        elif (len(ids) != layer.weight.size(0) or len(set(ids)) != len(ids)
+              or any(i < 0 or i >= block.num_experts for i in ids)):
+            continue
+        yield f'{prefix}.experts.{name}.weight'
+        # Block-aligned scales are fully generated from BF16 or explicitly
+        # supplied in a prequantized export. Unknown scale layouts stay backed up.
+        if (type(layer) is LinearWeightsBlockedF8 and block.hidden_dim % layer.block_size == 0
+                and block.ffn_dim % layer.block_size == 0 and layer.scale_fmt is None):
+            yield f'{prefix}.experts.{name}.weight_scale_inv'
+
+
 class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):
     """ModelForCausalLM."""
+
+    @staticmethod
+    def refit_input_name(name):
+        return None if skipped_timeseries_input(name) else name
+
+    def fully_reloaded_parameter_names(self) -> Iterable[str]:
+        if type(self) is Qwen3_5MoeForConditionalGeneration:
+            for i, layer in enumerate(self.model.language_model.layers):
+                block = layer.mlp
+                if type(block) is Qwen3_5MoeSparseMoeBlock:
+                    prefix = f'model.language_model.layers.{i}.mlp'
+                    yield from _fully_reloaded_mlp_names(block.shared_expert, f'{prefix}.shared_expert')
+                    yield from _fully_reloaded_expert_names(block, prefix)
 
     packed_modules_mapping = {
         'qkv_proj': [
@@ -288,9 +330,8 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):
 
     def _load_weight_experts(self, name: str, loaded_weight: torch.Tensor, params_dict: dict[str, nn.Parameter]):
         """Load weight experts."""
-        import re
         # fused weights (bf16): experts.gate_up_proj / experts.down_proj
-        if any(k in name for k in ['experts.gate_up_proj', 'experts.down_proj']):
+        if packed_expert_parts(name):
             return self._load_weight_fused_experts(name, loaded_weight, params_dict)
 
         # non-fused weights (fp8): experts.<id>.<gate|up|down>_proj.*
@@ -299,13 +340,11 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):
             'up_proj': ('.experts.gate_up', 'up'),
             'down_proj': ('.experts.down', 'down'),
         }
-        m = re.search(r'\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)', name)
-        if m:
-            expert_id = int(m.group(1))
-            param_name, shard_id = proj_map[m.group(2)]
-            # e.g. .experts.42.gate_proj.weight -> .experts.gate_up.weight
-            suffix = name[m.end():]
-            param_key = name[:m.start()] + param_name + suffix
+        expert = split_expert_key(name)
+        if expert is not None:
+            prefix, expert_id, projection, suffix = expert
+            param_name, shard_id = proj_map[projection]
+            param_key = prefix + param_name + suffix
             param = params_dict[param_key]
             load_weight(param, loaded_weight, expert_id=expert_id, shard_id=shard_id)
         else:
@@ -367,9 +406,9 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):
             if __skip_layers(name):
                 continue
 
-            if 'mtp.' in name:
+            if name.startswith(MTP_PREFIX):
                 continue
-            if name.startswith(('model.time_series.', 'time_series_forecaster.')):
+            if skipped_timeseries_input(name):
                 continue
             if 'rotary_emb.inv_freq' in name:
                 continue

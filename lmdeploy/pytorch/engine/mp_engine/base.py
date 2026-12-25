@@ -63,24 +63,26 @@ class MPEngine(EngineBase):
         """End session."""
         return self._collective_rpc('end_session', session_id)
 
-    async def get_sleep_error(self, level: int = 1) -> str | None:
-        """Query coordinator sleep capability before frontend session
-        cleanup."""
-        return await self._collective_rpc_async('get_sleep_error', level)
+    async def reserve_sleep(self, level: int, ticket: str):
+        return await self._collective_rpc_async('reserve_sleep', level, ticket)
 
     async def can_reuse_weight_version(self, weight_version: str) -> bool:
         """Ask the engine workers whether the Store version can be reused."""
         return await self._collective_rpc_async('can_reuse_weight_version', weight_version)
 
-    async def sleep(self, level: int, weight_version: str | None = None):
-        """sleep."""
-        if weight_version is None:
-            return await self._collective_rpc_async('sleep', level)
-        return await self._collective_rpc_async('sleep', level, weight_version=weight_version)
+    async def release_sleep_reservation(self, ticket: str):
+        return await self._collective_rpc_async('release_sleep_reservation', ticket)
+
+    async def sleep(self, level: int = 1, ticket: str | None = None, weight_version: str | None = None):
+        return await self._collective_rpc_async('sleep', level, ticket,
+            **({'weight_version': weight_version} if weight_version is not None else {}))
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
-        return self._collective_rpc('wakeup', tags)
+        from lmdeploy.pytorch.weight_sync.sleep_wakeup import WakeConflict
+
+        if reason := self._collective_rpc('wakeup', tags):
+            raise WakeConflict(reason)
 
     def update_params(self, request: Any):
         """Update params."""

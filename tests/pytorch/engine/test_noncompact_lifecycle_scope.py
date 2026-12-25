@@ -104,9 +104,10 @@ def test_postprocess_retains_baseline_shield(monkeypatch, output, compact):
 def test_noncompact_release_needs_no_compact_stop_proof(monkeypatch):
     agent = BaseModelAgent.__new__(BaseModelAgent)
     agent.pd_runtime = None
+    agent._init_weight_sync()
     agent.cache_config = SimpleNamespace(compact_state_capacity=None)
     agent._background_task = object()
-    agent.kv_connector = agent.memdecode_agent = agent._checkpoint_engine_zmq_ctx = None
+    agent.kv_connector = agent.memdecode_agent = None
     agent.spec_agent = SimpleNamespace(cache_engine=object())
     agent.reset_graph_runner = lambda: None
     step_inputs = agent.step_inputs = object()
@@ -157,11 +158,11 @@ def test_engine_finally_keeps_baseline_release(monkeypatch, compact):
 def test_release_clears_compact_resources_without_stop_registration(monkeypatch, started):
     agent = BaseModelAgent.__new__(BaseModelAgent)
     agent.pd_runtime = None
+    agent._init_weight_sync()
     agent.ssm_state_cursor = object()
     agent.cache_config = SimpleNamespace(compact_state_capacity=object())
     agent._background_task = object() if started else None
     agent.kv_connector = None
-    agent._checkpoint_engine_zmq_ctx = None
     agent.memdecode_agent = None
     agent.spec_agent = SimpleNamespace(cache_engine=object())
     agent.reset_graph_runner = lambda: None

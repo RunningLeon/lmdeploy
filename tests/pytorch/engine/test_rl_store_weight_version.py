@@ -5,10 +5,19 @@ import pytest
 
 from lmdeploy.messages import KVTransferConfig
 from lmdeploy.pytorch.engine.model_agent import agent as module
+from lmdeploy.pytorch.weight_sync import weight_update
+
+
+def publish(agent, **kwargs):
+    agent._store.publish(agent.cache_config, agent.kv_connector, agent.dist_config, agent.dist_ctx, **kwargs)
 
 
 def make_agent(extra=None, world_size=1, rank=0):
     agent = module.BaseModelAgent.__new__(module.BaseModelAgent)
+    agent._init_weight_sync()
+    agent.model_config = None
+    agent.patched_model = None
+    agent.spec_agent = None
     transfer = None if extra is None else KVTransferConfig(
         kv_connector='MooncakeStoreConnector', kv_role='kv_both', kv_connector_extra_config=dict(extra))
     agent.cache_config = SimpleNamespace(kv_transfer_config=transfer)
@@ -25,7 +34,7 @@ def test_default_keeps_static_store_namespace(extra, version, monkeypatch):
     broadcast = Mock()
     monkeypatch.setattr(module.dist, 'broadcast_object_list', broadcast)
     monkeypatch.setattr(module.dist, 'all_gather_object', lambda output, value, group: None)
-    agent._advance_rl_store_weight_version()
+    publish(agent)
     broadcast.assert_not_called()
     if extra is not None:
         assert 'weight_version' not in agent.cache_config.kv_transfer_config.kv_connector_extra_config
@@ -34,9 +43,9 @@ def test_default_keeps_static_store_namespace(extra, version, monkeypatch):
 def test_version_changes_each_commit_and_leaves_base_prefix(monkeypatch):
     agent = make_agent({'rl_weight_versioning': True, 'cache_prefix': 'run-a'})
     cfg = agent.cache_config.kv_transfer_config.kv_connector_extra_config
-    agent._advance_rl_store_weight_version()
+    publish(agent)
     first = cfg['weight_version']
-    agent._advance_rl_store_weight_version()
+    publish(agent)
     assert first != cfg['weight_version'] and cfg['cache_prefix'] == 'run-a'
 
 
@@ -44,9 +53,9 @@ def test_live_connector_rejected_before_weight_write():
     agent = make_agent({'rl_weight_versioning': True})
     agent.kv_connector = object()
     with pytest.raises(RuntimeError, match='require sleep'):
-        agent._check_rl_store_weights_update()
+        agent._store.check_write(agent.cache_config, agent.kv_connector)
     with pytest.raises(RuntimeError, match='require sleep'):
-        agent._load_updated_weight_bucket([], 'test')
+        agent._updater.load(agent._update_target(), 'test', [])
     assert 'weight_version' not in agent.cache_config.kv_transfer_config.kv_connector_extra_config
 
 
@@ -57,7 +66,7 @@ def test_dp_tp_ranks_receive_common_version(monkeypatch):
         version[0] = 'new-committed-weights'
     monkeypatch.setattr(module.dist, 'broadcast_object_list', broadcast)
     monkeypatch.setattr(module.dist, 'all_gather_object', lambda output, value, group: None)
-    agent._advance_rl_store_weight_version()
+    publish(agent)
     assert agent.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] == 'new-committed-weights'
 
 
@@ -66,13 +75,13 @@ def test_failed_collective_does_not_publish_new_version(monkeypatch):
     monkeypatch.setattr(module.dist, 'all_gather_object', Mock(side_effect=RuntimeError('collective failed')))
     monkeypatch.setattr(module.dist, 'broadcast_object_list', Mock(side_effect=RuntimeError('collective failed')))
     with pytest.raises(RuntimeError, match='collective failed'):
-        agent._advance_rl_store_weight_version()
+        publish(agent)
     assert agent.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] == 'old'
 
 
 def test_sleep_changes_namespace_even_without_new_weights():
     agent = make_agent({'rl_weight_versioning': True, 'weight_version': 'before-sleep'})
-    agent._advance_rl_store_weight_version(reason='sleep')
+    publish(agent, reason='sleep')
     assert agent.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] != 'before-sleep'
 
 
@@ -81,27 +90,27 @@ class TestCrossEngineStoreEpoch:
         agents = [make_agent({'rl_weight_versioning': True, 'rl_share_across_engines': True,
                               'weight_version': f'bootstrap-{i}'}) for i in range(2)]
         for agent in agents:
-            agent._advance_rl_store_weight_version(version='a' * 32)
+            publish(agent, version='a' * 32)
         versions = {a.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] for a in agents}
         assert versions == {'a' * 32}
 
     def test_sleep_invalidates_and_requires_new_commit(self):
         a = make_agent({'rl_weight_versioning': True, 'rl_share_across_engines': True})
-        a._advance_rl_store_weight_version(version='a' * 32)
-        a._advance_rl_store_weight_version(reason='sleep')
+        publish(a, version='a' * 32)
+        publish(a, reason='sleep')
         assert a.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] != 'a' * 32
         a.memdecode_agent = None
         with pytest.raises(RuntimeError, match='successful full weight commit'):
             a.wakeup(tags=['kv_cache'])
-        a._advance_rl_store_weight_version(version='b' * 32)
-        assert a._rl_store_needs_commit is False
+        publish(a, version='b' * 32)
+        assert a._store.pending is False
 
     def test_missing_version_uses_internal_version(self):
         a = make_agent({'rl_weight_versioning': True, 'rl_share_across_engines': True, 'weight_version': 'private'})
-        a._rl_store_needs_commit = True
-        a._advance_rl_store_weight_version()
+        a._store.pending = True
+        publish(a)
         assert a.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] != 'private'
-        assert a._rl_store_needs_commit is False
+        assert a._store.pending is False
 
     def test_engine_disagreement_does_not_publish(self, monkeypatch):
         a = make_agent({'rl_weight_versioning': True, 'rl_share_across_engines': True,
@@ -110,7 +119,7 @@ class TestCrossEngineStoreEpoch:
             values[-1] = ('b' * 32, None)
         monkeypatch.setattr(module.dist, 'all_gather_object', gather)
         with pytest.raises(ValueError, match='disagree'):
-            a._advance_rl_store_weight_version(version='a' * 32)
+            publish(a, version='a' * 32)
         assert a.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] == 'private'
 
     @pytest.mark.parametrize('name,payload', [
@@ -143,7 +152,7 @@ class TestCrossEngineStoreEpoch:
 def test_mixed_epoch_rejection_collective_order(values, rank, shared, monkeypatch):
     agent = make_agent({'rl_weight_versioning': True, 'rl_share_across_engines': shared,
                         'weight_version': 'private'}, world_size=2, rank=rank)
-    agent._rl_store_needs_commit = True
+    agent._store.pending = True
     def gather(output, value, group):
         assert value == (values[rank], None) and group is agent.dist_ctx.cpu_group
         output[:] = [(v, None) for v in values]
@@ -151,26 +160,26 @@ def test_mixed_epoch_rejection_collective_order(values, rank, shared, monkeypatc
     monkeypatch.setattr(module.dist, 'all_gather_object', exchange)
     message = 'non-empty' if values == ['', ''] else 'disagree'
     with pytest.raises(ValueError, match=message):
-        agent._advance_rl_store_weight_version(version=values[rank])
+        publish(agent, version=values[rank])
     exchange.assert_called_once()
     assert agent.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] == 'private'
-    assert agent._rl_store_needs_commit is True
+    assert agent._store.pending is True
 
 
 @pytest.mark.parametrize('rank', [0, 1])
 def test_uniform_epoch_collective_commit(rank, monkeypatch):
     agent = make_agent({'rl_weight_versioning': True, 'rl_share_across_engines': True,
                         'weight_version': 'private'}, world_size=2, rank=rank)
-    agent._rl_store_needs_commit = True
+    agent._store.pending = True
     def gather(output, value, group):
         assert value == ('a' * 32, None) and group is agent.dist_ctx.cpu_group
         output[:] = [value, value]
     exchange = Mock(side_effect=gather)
     monkeypatch.setattr(module.dist, 'all_gather_object', exchange)
-    agent._advance_rl_store_weight_version(version='a' * 32)
+    publish(agent, version='a' * 32)
     exchange.assert_called_once()
     assert agent.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] == 'a' * 32
-    assert agent._rl_store_needs_commit is False
+    assert agent._store.pending is False
 
 
 @pytest.mark.parametrize('shared', [False, True])
@@ -178,22 +187,22 @@ def test_uniform_epoch_collective_commit(rank, monkeypatch):
 def test_all_none_generates_engine_internal_version(shared, rank, monkeypatch):
     agent = make_agent({'rl_weight_versioning': True, 'rl_share_across_engines': shared,
                         'weight_version': 'private'}, world_size=2, rank=rank)
-    agent._rl_store_needs_commit = True
+    agent._store.pending = True
     gathered = Mock()
     def broadcast(output, src, group):
         assert src == 0 and group is agent.dist_ctx.cpu_group
         output[0] = 'internally-generated'
     monkeypatch.setattr(module.dist, 'all_gather_object', gathered)
     monkeypatch.setattr(module.dist, 'broadcast_object_list', broadcast)
-    agent._advance_rl_store_weight_version()
+    publish(agent)
     gathered.assert_called_once()
     assert agent.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] == 'internally-generated'
-    assert agent._rl_store_needs_commit is False
+    assert agent._store.pending is False
 
 
 def test_external_version_works_without_cross_engine_opt_in():
     agent = make_agent({'rl_weight_versioning': True, 'weight_version': 'old'})
-    agent._advance_rl_store_weight_version(version='step-17')
+    publish(agent, version='step-17')
     assert agent.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] == 'step-17'
 
 
@@ -212,16 +221,16 @@ def test_update_params_commits_request_version_only_after_finalization(finished,
     model = object()
     agent.patched_model = SimpleNamespace(get_model=lambda: model)
     agent.spec_agent = SimpleNamespace(get_model=lambda: None)
-    agent._split_updated_weights = lambda weights: (weights, [])
+    agent.spec_agent.split_updated_weights = lambda weights: (weights, [])
     agent.all_context = nullcontext
-    agent._update_params_ipc_tensor = object()
-    agent._update_params_ipc_event = object()
+    agent._updater.direct.tensor = object()
+    agent._updater.direct.event = object()
     finalized = []
     def finalize(target):
         assert target is model
         assert agent.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] == 'private'
         finalized.append(target)
-    monkeypatch.setattr(module, 'process_weights_after_loading', finalize)
+    monkeypatch.setattr(weight_update, 'process_weights_after_loading', finalize)
     monkeypatch.setattr(module.torch.cuda, 'synchronize', lambda: None)
     monkeypatch.setattr(module.torch.cuda, 'empty_cache', lambda: None)
     payload = base64.b64encode(pickle.dumps([])).decode()
@@ -234,11 +243,11 @@ def test_update_params_commits_request_version_only_after_finalization(finished,
             assert actual == version
         else:
             assert actual != 'private'
-        assert agent._rl_store_needs_commit is False
-        assert agent._update_params_ipc_tensor is None and agent._update_params_ipc_event is None
+        assert agent._store.pending is False
+        assert agent._updater.direct.tensor is None and agent._updater.direct.event is None
     else:
         assert not finalized and actual == 'private'
-        assert agent._rl_store_needs_commit is True
+        assert agent._store.pending is True
 
 
 def test_update_params_failed_finalizer_does_not_commit_version(monkeypatch):
@@ -249,18 +258,19 @@ def test_update_params_failed_finalizer_does_not_commit_version(monkeypatch):
     from lmdeploy.serve.openai.protocol import UpdateParamsRequest
 
     agent = make_agent({'rl_weight_versioning': True, 'rl_share_across_engines': True, 'weight_version': 'private'})
-    agent._rl_store_needs_commit = True
+    agent._store.pending = True
     agent.patched_model = SimpleNamespace(get_model=lambda: object())
     agent.spec_agent = SimpleNamespace(get_model=lambda: None)
-    agent._split_updated_weights = lambda weights: (weights, [])
+    agent.spec_agent.split_updated_weights = lambda weights: (weights, [])
     agent.all_context = nullcontext
-    monkeypatch.setattr(module, 'process_weights_after_loading', Mock(side_effect=RuntimeError('finalize failed')))
+    monkeypatch.setattr(weight_update, 'process_weights_after_loading',
+                        Mock(side_effect=RuntimeError('finalize failed')))
     request = UpdateParamsRequest(serialized_named_tensors=base64.b64encode(pickle.dumps([])).decode(),
                                   finished=True, weight_version='step-17')
     with pytest.raises(RuntimeError, match='finalize failed'):
         agent.update_params(request)
     assert agent.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] == 'private'
-    assert agent._rl_store_needs_commit is True
+    assert agent._store.pending is True
 
 
 def _exercise_failed_tp_commit(rank, rendezvous):
@@ -281,19 +291,19 @@ def _exercise_failed_tp_commit(rank, rendezvous):
         a = make_agent({'rl_weight_versioning': True, 'rl_share_across_engines': True,
                         'weight_version': 'private'}, world_size=2, rank=rank)
         a.dist_ctx = SimpleNamespace(rank=rank, cpu_group=dist.group.WORLD, tp_group=SimpleNamespace(rank=rank))
-        a._rl_store_needs_commit = True
-        a._update_params_ipc_event = None
+        a._store.pending = True
+        a._updater.direct.event = None
         model = torch.nn.Linear(1, 1, bias=False)
         model.load_weights = lambda weights: model.load_state_dict(dict(weights))
         a.patched_model = SimpleNamespace(get_model=lambda: model)
         a.spec_agent = SimpleNamespace(get_model=lambda: None)
-        a._split_updated_weights = lambda weights: (weights, [])
+        a.spec_agent.split_updated_weights = lambda weights: (weights, [])
         a.all_context = nullcontext
         cfg = a.cache_config.kv_transfer_config.kv_connector_extra_config
         a.memdecode_agent = None
         def update(value, *, version=None, invalid_peer=False):
             bucket = FlattenedTensorBucket([('weight', torch.tensor([[value]]))])
-            a._update_params_ipc_tensor = bucket.get_flattened_tensor()
+            a._updater.direct.tensor = bucket.get_flattened_tensor()
             payload = base64.b64encode(pickle.dumps({'metadata': bucket.metadata})).decode()
             payloads = [payload, 'invalid' if invalid_peer else payload]
             a.update_params(UpdateParamsRequest(serialized_named_tensors=payloads, load_format='flattened_bucket',
@@ -303,7 +313,7 @@ def _exercise_failed_tp_commit(rank, rendezvous):
             for failure in ('deserialize', 'finalize'):
                 # Complete a full refresh before each attempt, without waking KV.
                 update(5., version='previous')
-                assert not a._rl_store_needs_commit
+                assert not a._store.pending
                 if failure == 'finalize':
                     update(3.)
                     with pytest.raises(RuntimeError, match='successful full weight commit'):
@@ -313,16 +323,35 @@ def _exercise_failed_tp_commit(rank, rendezvous):
                     if failure == 'finalize' and rank == 1:
                         raise RuntimeError('injected finalizer failure')
 
-                with patch.object(module, 'process_weights_after_loading', finalize):
+                with patch.object(weight_update, 'process_weights_after_loading', finalize):
                     with pytest.raises(RuntimeError, match='weight update failed on rank 1'):
                         update(3., version='rejected', invalid_peer=failure == 'deserialize')
-                assert cfg['weight_version'] == 'previous' and a._rl_store_needs_commit
+                assert cfg['weight_version'] == 'previous' and a._store.pending
                 with pytest.raises(RuntimeError, match='successful full weight commit'):
                     a.wakeup(tags=['kv_cache'])
 
             update(7., version='fresh')
-            assert cfg['weight_version'] == 'fresh' and not a._rl_store_needs_commit
+            assert cfg['weight_version'] == 'fresh' and not a._store.pending
             assert model.weight.item() == 7.
+
+            # Staged VMM admission must also fail closed when the Store is private:
+            # there is no shared-namespace pending flag to protect KV wakeup.
+            from lmdeploy.pytorch.weight_sync.sleep_wakeup import SleepWakeCycle, SleepWakePhase, validate_wake_phase
+
+            cfg['rl_share_across_engines'] = False
+            a.dist_config.ep = 1
+            from lmdeploy.pytorch.models.checkpoint_schema import CheckpointSchema
+            a._updater.schema = CheckpointSchema.build({'weight': ((1, 1), torch.float32)})
+            a._cycle = SleepWakeCycle(empty_init=True)
+            update(9., version='agreed')
+            assert a._cycle.phase is SleepWakePhase.WEIGHTS_READY and cfg['weight_version'] == 'agreed'
+            a._cycle = SleepWakeCycle(empty_init=True)
+            with pytest.raises(ValueError, match='disagree'):
+                update(11., version=f'rejected-{rank}')
+            assert model.weight.item() == 11. and cfg['weight_version'] == 'agreed'
+            assert a._store.pending and a._cycle.phase is SleepWakePhase.FAILED
+            with pytest.raises(RuntimeError, match='Incomplete'):
+                validate_wake_phase(a._cycle.phase, 2, ['kv_cache'], cold=False, remap_weights=False)
     finally:
         dist.destroy_process_group()
 
@@ -351,14 +380,15 @@ def _exercise_distributed_graph_reset_failure(rank, rendezvous):
         model.load_weights = lambda weights: model.load_state_dict(dict(weights))
         agent.patched_model = SimpleNamespace(get_model=lambda: model)
         agent.spec_agent = SimpleNamespace(get_model=lambda: None)
-        agent._split_updated_weights = lambda weights: (weights, [])
-        agent._finalize_updated_modules = Mock()
-        agent.state = SimpleNamespace(is_sleeping=True)
+        agent.spec_agent.split_updated_weights = lambda weights: (weights, [])
+        agent.patched_model.get_prefill_warmup_token_sizes = lambda: []
+        agent._updater.finish_local = Mock()
+        agent.state = SimpleNamespace(is_sleeping=False)
         agent.reset_graph_runner = Mock(side_effect=RuntimeError('graph reset failed') if rank == 1 else None)
 
         def refresh(weight, version):
-            agent._load_updated_weight_bucket([('weight', torch.tensor([[weight]]))], 'test')
-            agent._finalize_updated_weights(weight_version=version)
+            agent._updater.load(agent._update_target(), 'test', [('weight', torch.tensor([[weight]]))])
+            agent._updater.finalize(agent._update_target(), agent._refresh_graphs_after_update, None, version)
 
         with pytest.raises(RuntimeError, match='rank 1: RuntimeError: graph reset failed'):
             refresh(3., 'rejected')
@@ -400,7 +430,7 @@ def test_first_store_commit_required_only_for_empty_init(monkeypatch, empty_init
             asyncio.run(agent.sleep(1, 'v1'))
         with pytest.raises(RuntimeError, match='successful full weight commit'):
             agent.wakeup(['kv_cache'])
-        agent._advance_rl_store_weight_version(version='v2')
+        publish(agent, version='v2')
         assert agent.can_reuse_weight_version('v2')
 
 
@@ -419,16 +449,18 @@ def _exercise_partial_ce_map(rank, rendezvous):
         agent = make_agent({'rl_weight_versioning': True, 'weight_version': 'v1'}, world_size=2, rank=rank)
         agent.all_context = nullcontext
         agent.dist_ctx.cpu_group = dist.group.WORLD
-        agent._checkpoint_engine_zmq_ctx = object()
+        agent._updater.checkpoint.context = object()
         request = UpdateWeightsFromIPCRequest(zmq_handles={'GPU-0': 'bad-endpoint'}, weight_version='v2')
-        agent._load_updated_weight_bucket = Mock()
-        agent._finalize_updated_modules = Mock()
+        agent.patched_model = SimpleNamespace(get_model=lambda: None)
+        agent.spec_agent = SimpleNamespace(get_model=lambda: None)
+        agent._updater.load = Mock()
+        agent._updater.finish_local = Mock()
         agent._refresh_updated_graphs = Mock()
         for peer_error in (None, RuntimeError('invalid endpoint')):
             worker = Mock()
             worker.update_weights_from_ipc.side_effect = peer_error or (
                 lambda *args, run, **kwargs: run([('weight', module.torch.ones(1))]))
-            with (patch.object(module.importlib, 'import_module', return_value=worker),
+            with (patch.object(__import__('importlib'), 'import_module', return_value=worker),
                   patch.object(module.torch.cuda, 'current_device', return_value=rank),
                   patch.object(module.torch.cuda, 'get_device_properties', return_value=SimpleNamespace(uuid=rank))):
                 ok, message = agent.update_weights_from_ipc(request)

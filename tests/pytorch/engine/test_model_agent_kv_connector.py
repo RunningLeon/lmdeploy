@@ -18,6 +18,7 @@ from lmdeploy.pytorch.kv_connector import (
     KVConnectorRole,
     build_kv_connector,
 )
+from lmdeploy.pytorch.weight_sync.sleep_wakeup import SleepWakeupState
 
 
 def _cache_config(transfer_config=None):
@@ -89,17 +90,18 @@ def _bare_model_agent():
 
     agent = BaseModelAgent.__new__(BaseModelAgent)
     agent.pd_runtime = None
+    agent._init_weight_sync()
     agent.all_context = nullcontext
     agent.compact_state_plan = None
     agent.cache_config = _enabled_config()
     agent.model_config = SimpleNamespace(num_replicate_key_value_heads=4, enable_replayssm=True)
+    agent.dist_ctx = None
     agent.rank = 7
     agent.cache_stream = object()
     agent._get_connector_cache_schema = lambda: 'test-schema'
     agent.block_cache_plan = object()
     agent.dist_config = SimpleNamespace(attn_tp=8)
     agent.memdecode_agent = None
-    agent._checkpoint_engine_zmq_ctx = None
     agent.spec_agent = SimpleNamespace(cache_engine=None)
     return agent
 
@@ -352,7 +354,7 @@ def test_sleep_shuts_down_connector_before_dropping_cache(monkeypatch, level):
     agent.cache_engine = cache_engine
     agent.state_cache_engine = object()
     agent.dist_config = SimpleNamespace(dp=1)
-    agent.state = SimpleNamespace(is_sleeping=False,
+    agent.state = SleepWakeupState(is_sleeping=False,
                                   to_sleep=SimpleNamespace(clear=lambda: events.append('sleep-clear')))
     mega_moe = SimpleNamespace(release_workspaces=lambda: events.append('release-workspaces'))
     model = SimpleNamespace(to=lambda **kwargs: events.append(kwargs['device']), mega_moe=mega_moe)
@@ -363,8 +365,8 @@ def test_sleep_shuts_down_connector_before_dropping_cache(monkeypatch, level):
     agent._drain_queues = lambda: events.append('drain')
     agent._release_completed_h2d_transfers = lambda: events.append('release-h2d')
     agent.reset_runtime_state = lambda: events.append('reset-runtime')
-    agent._update_params_ipc_tensor = object()
-    agent._update_params_ipc_event = object()
+    agent._updater.direct.tensor = object()
+    agent._updater.direct.event = object()
     monkeypatch.setattr(agent_module.torch.cuda, 'synchronize', lambda: events.append('cuda-sync'))
     monkeypatch.setattr(agent_module.torch.cuda, 'empty_cache', lambda: events.append('empty-cache'))
 
@@ -845,7 +847,7 @@ def test_release_shuts_down_connector_before_dropping_cache(monkeypatch):
 def test_wakeup_rebuilds_connector_with_kv_cache():
     events = []
     agent = _bare_model_agent()
-    agent.state = SimpleNamespace(is_sleeping=True)
+    agent.state = SleepWakeupState(is_sleeping=True)
     agent.dist_config = SimpleNamespace(dp=1)
     mega_moe = SimpleNamespace(restore_workspaces=lambda: events.append('restore-workspaces'))
     agent.patched_model = SimpleNamespace(get_model=lambda: SimpleNamespace(mega_moe=mega_moe))

@@ -496,6 +496,9 @@ class RayExecutor(ExecutorBase):
         votes = await self.collective_rpc_async('can_reuse_weight_version', (weight_version, ))
         return bool(votes) and all(votes)
 
+    async def sleep_admission_error(self, level: int):
+        return await self.collective_rpc_async('sleep_admission_error', args=(level, ))
+
     async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
         args = (level, ) if weight_version is None else (level, weight_version)
@@ -507,7 +510,9 @@ class RayExecutor(ExecutorBase):
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
-        if tags is None or 'kv_cache' in tags:
+        # CUDA workers own the fixed KV layout and vote before mapping it.
+        # Startup sizing here could throw on one DP frontend before its peers vote.
+        if (self.device_type != 'cuda' or torch.version.cuda is None) and (tags is None or 'kv_cache' in tags):
             self.update_configs()
         self.collective_rpc('wakeup', (tags, ))
 

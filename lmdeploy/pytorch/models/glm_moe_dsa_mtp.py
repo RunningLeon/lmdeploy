@@ -16,6 +16,7 @@ from .glm_moe_dsa import (
     DSATopKIndicesBuffer,
     GlmMoeDsaDecoderLayer,
 )
+from .glm_schema import draft_schema
 
 
 class GlmMoeDsaSharedHead(nn.Module):
@@ -176,6 +177,8 @@ class GlmMoeDsaMultiTokenPredictor(nn.Module):
 
 class GlmMoeDsaMTPModel(DeepseekMTPModel):
     """GLM-MoE-DSA MTP model."""
+
+    get_checkpoint_weight_schema = draft_schema
 
     def __init__(
         self,

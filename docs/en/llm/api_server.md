@@ -438,3 +438,7 @@ internal cache storage, or the final full history required by training.
    - **Client-side matching.** On `/v1/completions`, or on `/v1/chat/completions` with a parser configuration that does not support GLM content matching, the server skips multi-token stop strings. To stop at one of these strings, use a streaming client, check the accumulated text after each chunk, and exit the loop when it matches. A stop string can start in one chunk and end in the next.
 
 4. To customize a chat template, please refer to [chat_template.md](../advance/chat_template.md).
+
+## Migrating CUDA PyTorch sleep/wakeup clients
+
+Use level 1 for ordinary serving: weights are preserved and a plain `POST /wakeup` resumes inference. This CUDA level-2 workflow is supported only with the Ray executor; Uni and MP reject level 2 before draining requests. On Ray, level 2 is a refit cycle, not a disk reload: wake `weights`, send a complete weight update, then wake `kv_cache`. A rejected wake does not make the model ready.

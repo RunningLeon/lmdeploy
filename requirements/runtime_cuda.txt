@@ -9,5 +9,6 @@ peft<=0.14.0
 prometheus_client
 tilelang==0.1.11; sys_platform == "linux" and "aarch64" not in platform_machine and "arm" not in platform_machine
 torch>=2.0.0,<=2.14.1,!=2.12.0,!=2.12.1
+torch-memory-saver==0.0.10
 torchvision>=0.15.0,<=0.29.2
 triton<=3.8.0,>=3.4.0; sys_platform == "linux" and "aarch64" not in platform_machine and "arm" not in platform_machine

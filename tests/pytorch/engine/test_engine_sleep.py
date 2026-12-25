@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 import torch
 
-from lmdeploy.messages import EngineOutput, ResponseType
+from lmdeploy.messages import EngineOutput, PytorchEngineConfig, ResponseType
 from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
 from lmdeploy.pytorch.engine.engine import Engine
 from lmdeploy.pytorch.engine.engine_instance import EngineInstance
@@ -76,6 +76,9 @@ class _FakeEngineLoop:
 
 class _FakeExecutor:
 
+    async def sleep_admission_error(self, level):
+        return [None]
+
     def __init__(self, engine):
         self.engine = engine
         self.sleep_calls = []
@@ -118,16 +121,45 @@ def event_loop():
 def _build_sleeping_test_engine(event_loop):
     engine = Engine.__new__(Engine)
     engine.engine_conn = SimpleNamespace(reset=lambda: None)
+    engine.engine_config = PytorchEngineConfig()
     engine.req_manager = RequestManager()
     resp = Response(type=ResponseType.INTERNAL_ENGINE_ERROR, sender_id=0, event=asyncio.Event())
     seq = _FakeSequence(resp)
     session = _FakeSession(1, seq)
     engine.events = []
     engine.scheduler = _FakeScheduler(session, engine.events)
+    engine._initial_offload_pending = False
     engine._sleeping_tags = set()
     engine._engine_loop = _FakeEngineLoop(engine)
     engine.executor = _FakeExecutor(engine)
     return engine, resp
+
+
+@pytest.mark.parametrize(('level', 'tags'), [(3, set()), (2, {'weights', 'kv_cache'}), (2, {'kv_cache'})])
+def test_vmm_invalid_sleep_does_not_drain_or_cancel(event_loop, level, tags):
+    engine, resp = _build_sleeping_test_engine(event_loop)
+    engine._sleeping_tags = tags.copy()
+    if tags:
+        engine.req_manager.block_request_types({RequestType.ADD_SESSION, RequestType.ADD_MESSAGE})
+    with pytest.raises(ValueError):
+        event_loop.run_until_complete(engine.sleep(level))
+    assert engine._sleeping_tags == tags
+    assert not engine.events and not resp.is_done
+    for kind in (RequestType.ADD_SESSION, RequestType.ADD_MESSAGE):
+        assert engine.req_manager.is_request_blocked(kind) == bool(tags)
+
+
+def test_empty_init_first_offload_dispatches_without_draining_again(event_loop):
+    engine, _ = _build_sleeping_test_engine(event_loop)
+    from unittest.mock import AsyncMock
+    engine._initial_offload_pending = True
+    engine._sleeping_tags = {'weights', 'kv_cache'}
+    engine.executor.sleep = AsyncMock()
+    event_loop.run_until_complete(engine.sleep(2))
+    with pytest.raises(ValueError, match='active wake/update'):
+        event_loop.run_until_complete(engine.sleep(2))
+    engine.executor.sleep.assert_awaited_once_with(2)
+    assert engine._sleeping_tags == {'weights', 'kv_cache'} and not engine.events
 
 
 def test_engine_sleep_blocks_inputs_cancels_sessions_then_sleeps(event_loop):
@@ -176,6 +208,7 @@ def test_frontend_sleep_failure_uses_authoritative_backend_state(event_loop, fai
     backend, _ = _build_sleeping_test_engine(event_loop)
     frontend = AsyncEngine.__new__(AsyncEngine)
     frontend.backend = 'pytorch'
+    frontend.backend_config = PytorchEngineConfig()
     frontend.engine = backend
     frontend.backend = 'pytorch'
     backend.executor.can_reuse_weight_version = AsyncMock(return_value=True)
@@ -316,6 +349,7 @@ def test_mp_executor_wakeup_waits_for_kv_cache():
 
     def _collective_rpc(method, args=None, return_mask=0xff):
         calls.append((method, args, return_mask))
+        return [(None, None), (None, None)]
 
     executor.collective_rpc = _collective_rpc
 
@@ -324,7 +358,7 @@ def test_mp_executor_wakeup_waits_for_kv_cache():
     executor.wakeup()
 
     assert calls == [
-        ('wakeup', (['weights'], ), 0),
+        ('wakeup', (['weights'], ), 0xff),
         ('wakeup', (['kv_cache'], ), 0xff),
         ('wakeup', (None, ), 0xff),
     ]

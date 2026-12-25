@@ -40,8 +40,7 @@ installed, including during Broadcast, so the HCA setting can also be needed
 for Broadcast in that environment. Every ParameterServer process that hands a
 CUDA IPC buffer to LMDeploy must run on the same physical GPU as the
 corresponding LMDeploy worker. CUDA UUIDs are checked before the transfer.
-This colocation requirement applies to the inference-side ParameterServer that
-exports the final CUDA IPC buffer. A P2P source ParameterServer may remain on a
+A P2P source ParameterServer may remain on a
 remote training node; an inference-side joining ParameterServer first pulls
 from that source over Mooncake/RDMA and then exports locally to LMDeploy.
 
@@ -85,7 +84,16 @@ topology. Updating only one DP endpoint would omit experts owned by the other
 ranks and must be rejected before transfer.
 
 The service reports healthy-but-sleeping and rejects inference until both
-weights and KV cache are ready.
+weights and KV cache are ready. The empty model still holds GPU memory. If training
+needs that memory before the first update, call `sleep?level=2`, then
+`wakeup?tags=weights` before sending the full checkpoint. Wake `kv_cache` only after the update succeeds.
+
+Losing the POST response does not roll back an in-flight receive. Do not replay the same socket handles. An identical handle table is rejected while its receive is in flight, even across a pending sleep. A new ParameterServer may reuse the addresses after completion.
+For a cold update sent without an explicit weights wake, a successful receive removes `weights` from the
+`sleeping_tags` reported by `GET /update_weights_from_ipc`; wake only `kv_cache` after that.
+
+The next sleep waits for any already accepted CE receive or external NCCL bucket to finish.
+Only a successful final bucket marks the weights ready; a late reply cannot mark a later cycle ready.
 
 Check the receiver before starting ParameterServer transfer:
 
@@ -156,8 +164,8 @@ tensor names deterministically across ParameterServer ranks.
 ### Broadcast
 
 Leave `ranks` unset. checkpoint-engine broadcasts the registered checkpoint to
-all ParameterServer ranks, then each rank exports its buffer to its colocated
-LMDeploy worker:
+all ParameterServer ranks, then each rank exports its buffer to the LMDeploy
+worker on the same physical GPU:
 
 ```python
 ps.update('checkpoint-name', request_lmdeploy, ranks=None)
@@ -201,7 +209,7 @@ ps.update('checkpoint-name', request_lmdeploy, ranks=[0, 1, 2, 3])
 ## Online update
 
 LMDeploy does not automatically drain requests for this integration. Explicitly
-sleep the target, restore/rebuild its weight allocation, update it, and finally
+sleep the target, restore its weight mapping, update it, and finally
 wake KV cache:
 
 ```bash
@@ -210,21 +218,50 @@ curl -X POST -H 'Authorization: Bearer YOUR_API_KEY' \
   -H 'Content-Type: application/json' -d '{}' \
   'http://127.0.0.1:23333/sleep?level=2'
 
-# 2. Rebuild an empty CUDA weight allocation.
+# 2. Map the existing CUDA weight allocation.
 curl -X POST -H 'Authorization: Bearer YOUR_API_KEY' \
   -H 'Content-Type: application/json' -d '{}' \
   'http://127.0.0.1:23333/wakeup?tags=weights'
 
 # 3. Check GET /update_weights_from_ipc, then run ps.update(...).
 
-# 4. Rebuild KV cache and resume inference.
+# 4. Restore KV cache and resume inference.
 curl -X POST -H 'Authorization: Bearer YOUR_API_KEY' \
   -H 'Content-Type: application/json' -d '{}' \
   'http://127.0.0.1:23333/wakeup?tags=kv_cache'
 ```
 
-Level 1 keeps a CPU copy of the previous weights; level 2 discards them and
-rebuilds an empty model before the update.
+On CUDA, level 1 backs up the weights on the host; wake both tags to resume without an update.
+Level 2 keeps the virtual addresses but discards reloadable weight contents. Complete the full checkpoint update before waking KV.
+A fixed-layout wake does not resize KV. If the group's preflight rejects it, no rank starts mapping and the same request can be retried after freeing memory.
+A failure after mapping starts instead requires recreating the affected replica.
+
+A CUDA graph holds virtual addresses. Remapping the same addresses allows a retained decode graph to replay,
+but only if its cache and communication bindings still match on every rank. When sleep releases a resource
+the graph uses (for example, a DeepEP buffer), workers retire the old graph and recapture after rebuilding that resource.
+
+With MTP, target and draft keep separate KV layouts but release and remap GPU memory together. Free enough memory for both caches before waking KV.
+
+An empty-init rollout worker needs only model/tokenizer configuration, not checkpoint shards.
+A full update must cover the expected HF **input** names for the local target and MTP draft.
+Send a shared input embedding only once. The final (possibly empty) bucket ends the transfer;
+it does not establish completeness. A missing required draft weight blocks KV wake.
+
+Use the original model path. For an empty-init rollout, the model configuration and HF-to-loader mapping define the expected wire inputs, independently of the received buckets. XTuner BF16 experts can be sent to an online MoE-only FP8 loader without scales; a prequantized block-FP8 export must also send its matching scales. Send the scale tensors in their checkpoint dtype (FP32, BF16 or FP16) and original block shape, not the activation dtype.
+
+For Qwen3.5, GLM-5.2 and GLM-5.3 Flash, the trainer may export its physical predictor even when rollout speculation is disabled. Those predictor weights may be omitted on a target-only rollout; on a rollout with MTP enabled, the owned draft weights are required.
+
+For GLM-5.3 Flash text-only RL, pass `PytorchEngineConfig(language_model_only=True, empty_init=True, ...)` to the rollout workers. The text trainer exports no vision weights. A rollout that builds a real vision tower needs its complete vision export as well; an empty final bucket cannot initialize it. Check the backend config created by the XTuner rollout worker, not just the model path.
+
+For a DeepSeek-V3 target, send each routed expert separately, keep the head in model dtype and the router correction bias in FP32. If MTP is disabled, the appended predictor layers may be omitted. If sent, their checkpoint names, shapes and dtypes are still validated.
+
+After empty initialization, the worker records the local target and draft layout. The first level-2 sleep skips a CPU copy only for an allocation that a full refit is known to replace, with no alias requiring its old contents. Other allocations are preserved. Waking weights remaps the same model; it does not mark weights ready or change the expected training inputs (including BF16 inputs for online FP8).
+
+### Measuring memory at the final IPC bucket
+
+An empty final bucket can still materialize BF16 MoE weights in the backend’s inference layout. To check capacity, start a fresh rollout worker, keep the sender and bucket size unchanged, and record the driver’s free memory (`torch.cuda.mem_get_info()`) on the worker before finalization and around each MoE conversion. Compare the **lowest sampled free memory in the cold final** between runs with the same GPU, model and parallelism. Also record worker allocated/reserved memory and the sender’s memory: they measure different things. Repeat the update in the same worker as a warm control; allocator reuse can hide the cold requirement.
+
+For example, on one H200 with BF16 GLM-5.2-30B, TP1/EP1, MTP1 and a target IPC bucket size of 256 MiB, cold finalization reduced sampled free memory from 73.4 to 19.4 GiB across three conversions. The sender does not split tensors: a tensor larger than 256 MiB is sent in a bucket of its own, so the target is not a buffer size limit. This is a measurement for that configuration, not a minimum GPU size or a universal free-memory threshold.
 
 ## Failure recovery
 

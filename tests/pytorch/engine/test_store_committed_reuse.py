@@ -9,6 +9,7 @@ import torch
 from lmdeploy.messages import KVTransferConfig
 from lmdeploy.pytorch.engine.model_agent import agent as m
 from lmdeploy.serve.openai.protocol import UpdateWeightsFromDistributedRequest
+from lmdeploy.utils import FlattenedTensorBucket
 
 
 class TestCommittedStoreReuse:
@@ -24,14 +25,17 @@ class TestCommittedStoreReuse:
         a.kv_connector = None
         a.pd_runtime = None
         a.memdecode_agent = None
-        a._rl_store_needs_commit = False
-        a._pending_weight_group = None
+        a._init_weight_sync()
+        a._store.pending = False
+        a._updater.broadcast.pending = None
         a.dist_config = SimpleNamespace(world_size=1, dp=1)
         a.dist_ctx = SimpleNamespace(rank=0, cpu_group=None)
-        a.state = SimpleNamespace(is_sleeping=False, to_sleep=asyncio.Event())
+        a.model_config = None
+        from lmdeploy.pytorch.weight_sync.sleep_wakeup import SleepWakeupState
+        a.state = SleepWakeupState()
         model = torch.nn.Linear(2, 2)
         a.patched_model = SimpleNamespace(get_model=lambda: model)
-        a.spec_agent = SimpleNamespace(get_model=lambda: None)
+        a.spec_agent = SimpleNamespace(get_model=lambda: None, split_updated_weights=lambda weights: (weights, []))
         a.shutdown_kv_connector = Mock()
         a.reset_graph_runner = Mock()
         a.reset_runtime_state = Mock()
@@ -47,15 +51,15 @@ class TestCommittedStoreReuse:
         asyncio.run(a.sleep(1, weight_version='committed-v1'))
         runtime.close.assert_called_once_with()
         assert a.pd_runtime is None
-        assert extra['weight_version'] == 'committed-v1' and not a._rl_store_needs_commit
+        assert extra['weight_version'] == 'committed-v1' and not a._store.pending
         assert all(torch.equal(v, a.patched_model.get_model().state_dict()[k]) for k, v in before.items())
-        a._advance_rl_store_weight_version(version='refresh-v2')
+        a._store.publish(a.cache_config, a.kv_connector, a.dist_config, a.dist_ctx, version='refresh-v2')
         assert extra['weight_version'] == 'refresh-v2'
 
     @pytest.mark.parametrize('level,pending', [(2, False), (1, True)])
     def test_reuse_rejects_discarded_or_uncommitted_weights(self, level, pending):
         a, extra = self.agent()
-        a._rl_store_needs_commit = pending
+        a._store.pending = pending
         with pytest.raises((ValueError, RuntimeError)):
             asyncio.run(a.sleep(level, weight_version='committed-v1'))
         a.shutdown_kv_connector.assert_not_called()
@@ -79,9 +83,9 @@ class TestCommittedStoreReuse:
 def test_empty_init_rejects_marker_without_data(monkeypatch):
     """An empty-init worker cannot publish a version from a marker alone."""
     a, extra = TestCommittedStoreReuse.agent()
-    a._rl_store_needs_commit = True
-    a._model_update_group = {'g': object()}
-    a._split_updated_weights = lambda weights: (weights, [])
+    a._store.pending = True
+    a._updater.broadcast.groups = {'g': object()}
+    a.spec_agent.split_updated_weights = lambda weights: (weights, [])
     a.state.is_sleeping = True
     monkeypatch.setattr(torch.cuda, 'current_device', lambda: 'cpu')
     monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
@@ -89,7 +93,7 @@ def test_empty_init_rejects_marker_without_data(monkeypatch):
                                                 finished=True, weight_version='v2')
     ok, message = a.update_weights_from_distributed(marker)
     assert not ok and 'without distributed weights' in message
-    assert a._rl_store_needs_commit and not a.can_reuse_weight_version('v2')
+    assert a._store.pending and not a.can_reuse_weight_version('v2')
     assert extra['weight_version'] == 'committed-v1'
 
 
@@ -104,7 +108,10 @@ async def _post_bucket(agent, request):
 
     receive = AsyncMock(side_effect=agent.update_weights_from_distributed)
     backend = SimpleNamespace(update_weights_from_distributed=receive)
-    frontend = SimpleNamespace(backend='pytorch', engine=backend, complete_weights_update=Mock())
+    from lmdeploy.serve.core.async_engine import AsyncEngine
+    frontend = AsyncEngine.__new__(AsyncEngine)
+    frontend.backend, frontend.engine = 'pytorch', backend
+    frontend.complete_weights_update = Mock()
     app = FastAPI()
     router = APIRouter()
     register(router, SimpleNamespace(async_engine=frontend))
@@ -129,8 +136,8 @@ def _exercise_live_receiver(rank, rendezvous):
         model = a.patched_model.get_model()
         model.weight.data.fill_(1.)
         model.load_weights = lambda weights: model.weight.data.copy_(dict(weights)['weight'])
-        a._split_updated_weights = lambda weights: (weights, [])
-        a._model_update_group = {'g': dist.group.WORLD}
+        a.spec_agent.split_updated_weights = lambda weights: (weights, [])
+        a._updater.broadcast.groups = {'g': dist.group.WORLD}
         a.state.is_sleeping = True
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(torch.cuda, 'current_device', lambda: 'cpu')
@@ -149,7 +156,7 @@ def _exercise_live_receiver(rank, rendezvous):
                 if rank == 0:
                     value = torch.full((2, 2), 7.)
                     if fmt:
-                        value = m.FlattenedTensorBucket(named_tensors=[('weight', value)]).get_flattened_tensor()
+                        value = FlattenedTensorBucket(named_tensors=[('weight', value)]).get_flattened_tensor()
                     dist.broadcast(value, src=0)
                 else:
                     a.kv_connector = object() if active else None

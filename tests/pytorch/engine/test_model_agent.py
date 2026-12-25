@@ -18,6 +18,15 @@ from lmdeploy.serve.openai.protocol import UpdateParamsRequest
 from lmdeploy.utils import FlattenedTensorBucket
 
 
+def _weight_worker():
+    agent = object.__new__(BaseModelAgent)
+    agent._init_weight_sync()
+    agent.model_config = agent.kv_connector = agent.pd_runtime = None
+    agent.dist_config = SimpleNamespace(world_size=1)
+    agent.dist_ctx = SimpleNamespace(cpu_group=None)
+    return agent
+
+
 @pytest.mark.parametrize('history_len', [0, 7])
 @pytest.mark.parametrize('num_spec_tokens', [0, 1, 3])
 @pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
@@ -2147,9 +2156,9 @@ class TestResetGraphRunner:
 
         events = []
         model = object()
-        agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent = _weight_worker()
         agent.cache_config = SimpleNamespace(compact_state_capacity=None, kv_transfer_config=None)
-        agent._model_update_group = {'update': object()}
+        agent._updater.broadcast.groups = {'update': object()}
         agent.patched_model = SimpleNamespace(
             get_model=lambda: model,
             get_prefill_warmup_token_sizes=lambda: prefill_token_sizes,
@@ -2165,10 +2174,11 @@ class TestResetGraphRunner:
         monkeypatch.setattr(torch.cuda, 'synchronize', lambda: events.append('synchronize'))
         monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: events.append('empty_cache'))
         monkeypatch.setattr(
-            'lmdeploy.pytorch.engine.model_agent.agent.process_weights_after_loading',
+            'lmdeploy.pytorch.weight_sync.weight_update.process_weights_after_loading',
             lambda updated_model: events.append(('finalize', updated_model)),
         )
 
+        agent._store.publish = lambda *args, **kwargs: events.append('version')
         request = UpdateWeightsFromDistributedRequest(
             names=[],
             dtypes=[],
@@ -2178,10 +2188,12 @@ class TestResetGraphRunner:
         )
         result = agent.update_weights_from_distributed(request)
 
-        expected = [('finalize', model), 'synchronize', 'reset']
+        expected = [('finalize', model), 'synchronize']
+        if not is_sleeping:
+            expected.append('reset')
         if expected_warmup:
             expected.append('warmup')
-        expected.append('empty_cache')
+        expected.extend(['version', 'empty_cache'])
         assert result == (True, 'Succeeded to update parameter online.')
         assert events == expected
 
@@ -2243,6 +2255,11 @@ class TestModelAgentWakeup:
         agent.memdecode_agent = None
         agent.patched_model = _GraphRunner(_Model())
         agent.spec_agent = SimpleNamespace(get_model=lambda: None, cache_config=spec_cache_config)
+        agent._init_weight_sync()
+        agent.model_config = None
+        agent.kv_connector = None
+        agent.dist_config = SimpleNamespace(world_size=1)
+        agent.dist_ctx = SimpleNamespace(cpu_group=None)
         agent.cache_config = cache_config
         agent.misc_config = SimpleNamespace(empty_init=False)
         agent._cache_plan_block_nbytes = (256, 128)
@@ -2278,7 +2295,7 @@ class TestModelAgentWakeup:
     @pytest.mark.parametrize('tags', [None, ['weights', 'kv_cache'], ['kv_cache', 'weights']])
     def test_pending_shared_commit_rejects_level2_wakeup_before_rebuilding(self, tags):
         agent, events, _, _ = self._make_level2_agent((256, 128))
-        agent._rl_store_needs_commit = True
+        agent._store.pending = True
 
         with pytest.raises(RuntimeError, match='successful full weight commit'):
             agent.wakeup(tags)
@@ -2287,7 +2304,7 @@ class TestModelAgentWakeup:
         assert next(agent.patched_model.get_model().parameters()).is_meta
         agent.wakeup(['weights'])
         assert events.count('build_model') == 1
-        assert agent._rl_store_needs_commit
+        assert agent._store.pending
 
     def test_level2_wakeup_rejects_changed_cache_block_sizes(self):
         agent, events, _, _ = self._make_level2_agent((512, 128))
@@ -2300,7 +2317,7 @@ class TestModelAgentWakeup:
 
     @pytest.mark.parametrize('pageable_offload', [False, True])
     def test_sleep_clears_middle_chunk_carryover_state(self, event_loop, monkeypatch, pageable_offload):
-        from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, SleepWakeupState
+        from lmdeploy.pytorch.engine.model_agent.agent import SleepWakeupState
         from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
 
         events = []
@@ -2355,7 +2372,7 @@ class TestModelAgentWakeup:
 
         spec_agent.draft_context = _draft_context
 
-        model_agent = BaseModelAgent.__new__(BaseModelAgent)
+        model_agent = _weight_worker()
         model_agent.state = SleepWakeupState()
         model_agent.dist_config = SimpleNamespace(dp=1)
         model_agent.memdecode_agent = None
@@ -2377,8 +2394,8 @@ class TestModelAgentWakeup:
         model_agent._pre_in_que.put_nowait('stale_middle_chunk_input')
         model_agent._in_que.put_nowait('stale_middle_chunk_cuda_input')
         model_agent._out_que.put_nowait('stale_middle_chunk_output')
-        model_agent._update_params_ipc_tensor = object()
-        model_agent._update_params_ipc_event = object()
+        model_agent._updater.direct.tensor = object()
+        model_agent._updater.direct.event = object()
 
         @contextmanager
         def _all_context():
@@ -2401,8 +2418,8 @@ class TestModelAgentWakeup:
         assert model_agent._pre_in_que.empty()
         assert model_agent._in_que.empty()
         assert model_agent._out_que.empty()
-        assert model_agent._update_params_ipc_tensor is None
-        assert model_agent._update_params_ipc_event is None
+        assert model_agent._updater.direct.tensor is None
+        assert model_agent._updater.direct.event is None
         assert 'main_reset' in events
         assert 'spec_reset' in events
         assert 'build_step_inputs' in events
@@ -2416,6 +2433,7 @@ class TestModelAgentWakeup:
         events = []
 
         model_agent = BaseModelAgent.__new__(BaseModelAgent)
+        model_agent._init_weight_sync()
         model_agent.state = SleepWakeupState()
         model_agent.state.is_sleeping = True
         model_agent.dist_config = SimpleNamespace(dp=2)
@@ -2442,7 +2460,6 @@ class TestCheckpointEngineWeightUpdate:
 
     @staticmethod
     def _make_agent(events):
-        from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 
         class _Module:
 
@@ -2468,13 +2485,12 @@ class TestCheckpointEngineWeightUpdate:
             def get_model(self):
                 return self.model
 
-        agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent = _weight_worker()
         agent.cache_config = SimpleNamespace(compact_state_capacity=None, kv_transfer_config=None)
         agent.patched_model = _PatchedModel()
         agent.spec_agent = BaseSpecModelAgent.__new__(BaseSpecModelAgent)
         agent.spec_agent._enabled = False
         agent.memdecode_agent = None
-        agent._checkpoint_engine_zmq_ctx = None
         agent.state = SimpleNamespace(is_sleeping=True)
 
         @contextmanager
@@ -2492,7 +2508,7 @@ class TestCheckpointEngineWeightUpdate:
     ])
     @pytest.mark.parametrize('shared', [False, True])
     def test_update_receives_buckets_and_finalizes_once(self, monkeypatch, store, version, fail, shared):
-        from lmdeploy.pytorch.engine.model_agent import agent as agent_module
+        from lmdeploy.pytorch.weight_sync import checkpoint_engine as agent_module
         from lmdeploy.serve.openai.protocol import UpdateWeightsFromIPCRequest
 
         events = []
@@ -2504,9 +2520,9 @@ class TestCheckpointEngineWeightUpdate:
                                                                     kv_connector_extra_config=extra)
             agent.kv_connector = None
             agent.dist_config = SimpleNamespace(world_size=1)
-            agent.dist_ctx = SimpleNamespace(rank=0)
+            agent.dist_ctx = SimpleNamespace(rank=0, cpu_group=None)
         context = object()
-        agent._checkpoint_engine_zmq_ctx = context
+        agent._updater.checkpoint.context = context
 
         def _update_weights_from_ipc(zmq_ctx, zmq_handle, device_id, *, run, post_hook):
             events.append(('receiver', zmq_ctx.context if store else zmq_ctx, zmq_handle, device_id))
@@ -2527,6 +2543,7 @@ class TestCheckpointEngineWeightUpdate:
             if fail == 'transfer':
                 raise RuntimeError('injected transfer failure after a bucket')
             if fail == 'graph':
+                agent.state.is_sleeping = False
                 agent.reset_graph_runner = Mock(side_effect=RuntimeError('injected graph failure'))
             if post_hook is not None:
                 post_hook()
@@ -2535,8 +2552,6 @@ class TestCheckpointEngineWeightUpdate:
             'checkpoint_engine.worker': SimpleNamespace(update_weights_from_ipc=_update_weights_from_ipc),
         }
         monkeypatch.setattr(agent_module.importlib, 'import_module', lambda name: modules[name])
-        monkeypatch.setattr(agent_module.ModelWeightLoader, '_rename_weights_iterator',
-                            staticmethod(lambda weights, _model: iter(weights)))
         monkeypatch.setattr(torch.cuda, 'current_device', lambda: 1)
         monkeypatch.setattr(torch.cuda, 'get_device_properties',
                             lambda _device: SimpleNamespace(uuid='device-uuid'))
@@ -2546,10 +2561,10 @@ class TestCheckpointEngineWeightUpdate:
             zmq_handles={'GPU-device-uuid': 'ipc://checkpoint-engine.sock'}, weight_version=version)
 
         # A CE refresh supersedes any unfinished distributed update.
-        agent._pending_weight_group = 'old-group'
+        agent._updater.broadcast.pending = 'old-group'
         success, message = agent.update_weights_from_ipc(request)
         if store:
-            assert agent._pending_weight_group is None
+            assert agent._updater.broadcast.pending is None
         if fail:
             reason = 'received no tensors' if fail in ('no-callback', 'empty-bucket') else f'injected {fail} failure'
             assert not success and reason in message
@@ -2564,23 +2579,48 @@ class TestCheckpointEngineWeightUpdate:
 
         assert success is True
         assert message == 'Succeeded to update weights from checkpoint-engine IPC.'
-        assert agent._checkpoint_engine_zmq_ctx is context
+        assert agent._updater.checkpoint.context is context
         assert events == [
             ('receiver', context, 'ipc://checkpoint-engine.sock', 1),
             ('load_weights', ['model.weight']),
             'module_update_weights',
             'synchronize',
-            'reset_graph_runner',
             'empty_cache',
         ]
 
+    def test_last_bucket_loader_error_cannot_commit_even_if_transport_calls_post_hook(self, monkeypatch):
+        from lmdeploy.pytorch.weight_sync import checkpoint_engine as module
+
+        events = []
+        agent = self._make_agent(events)
+
+        def fail(*args):
+            raise KeyError('unwritten weight')
+
+        agent._updater.load = fail
+
+        def receiver(_ctx, _handle, *, device_id, run, post_hook):
+            with pytest.raises(KeyError):
+                run([('bad', torch.ones(1))])
+            post_hook()
+
+        modules = {'zmq': SimpleNamespace(Context=object),
+                   'checkpoint_engine.worker': SimpleNamespace(update_weights_from_ipc=receiver)}
+        monkeypatch.setattr(module.importlib, 'import_module', modules.__getitem__)
+        monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
+        monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda _: SimpleNamespace(uuid='dev'))
+        monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+        ok, error = agent.update_weights_from_ipc(SimpleNamespace(zmq_handles={'GPU-dev': 'socket'}))
+        assert not ok and 'unwritten weight' in error
+        assert not events
+
     def test_rejected_update_does_not_load_weights(self, monkeypatch):
-        from lmdeploy.pytorch.engine.model_agent import agent as agent_module
+        from lmdeploy.pytorch.weight_sync import checkpoint_engine as agent_module
         from lmdeploy.serve.openai.protocol import UpdateWeightsFromIPCRequest
 
         events = []
         agent = self._make_agent(events)
-        agent._checkpoint_engine_zmq_ctx = object()
+        agent._updater.checkpoint.context = object()
 
         def _update_weights_from_ipc(_ctx, _handle, device_id, *, run, post_hook):
             run([('model.weight', torch.ones(1))])
@@ -2605,7 +2645,7 @@ class TestCheckpointEngineWeightUpdate:
 class TestMemDecodeModelAgentLifecycle:
 
     def _make_agent(self, enabled=True):
-        from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, SleepWakeupState
+        from lmdeploy.pytorch.engine.model_agent.agent import SleepWakeupState
 
         events = []
 
@@ -2622,7 +2662,7 @@ class TestMemDecodeModelAgentLifecycle:
             def reset_graph_runner(self):
                 pass
 
-        agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent = _weight_worker()
         agent.memdecode_agent = _MemDecodeAgent() if enabled else None
         agent.spec_agent = _SpecAgent()
         agent.state = SleepWakeupState()
@@ -2632,7 +2672,6 @@ class TestMemDecodeModelAgentLifecycle:
         agent.pd_runtime = None
         agent.cache_engine = object()
         agent.state_cache_engine = object()
-        agent._checkpoint_engine_zmq_ctx = None
 
         @contextmanager
         def _all_context():
@@ -2814,7 +2853,7 @@ class TestMemDecodeModelAgentLifecycle:
 
 @pytest.fixture(params=['flat', 'null_llm', 'nested', 'mirrored'])
 def weight_update_agent(request):
-    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent = _weight_worker()
     agent.cache_config = SimpleNamespace(compact_state_capacity=None, kv_transfer_config=None)
     config = SimpleNamespace(num_hidden_layers=5, num_nextn_predict_layers=2)
     # Follower ranks have the draft config but no local proposer.
@@ -2836,7 +2875,8 @@ def weight_update_agent(request):
 
 @pytest.mark.parametrize('method,enabled,indices', [
     ('deepseek_mtp', True, [2, 3]), ('qwen3_5_mtp', True, [6]),
-    ('deepseek_mtp', False, []), ('eagle', True, []),
+    ('deepseek_mtp', False, []), ('eagle', True, []), ('eagle3', True, []), ('hy3_mtp', True, []),
+    ('dflash', True, []), ('dspark', True, []),
 ])
 @pytest.mark.parametrize('prefix', ['model.layers.', 'model.language_model.layers.'])
 def test_split_updated_weights(weight_update_agent, method, enabled, indices, prefix):
@@ -2848,7 +2888,7 @@ def test_split_updated_weights(weight_update_agent, method, enabled, indices, pr
              'model.layers.50.eh_proj.weight', 'model.layers.7.eh_proj.weight', 'mtp.fc.weight', 'lm_head.weight']
     names = [name.replace('model.layers.', prefix) for name in names]
     weights = [(name, torch.zeros(1)) for name in names]
-    main, draft = agent._split_updated_weights(weights)
+    main, draft = agent.spec_agent.split_updated_weights(weights)
     assert [n for n, _ in draft] == [names[i] for i in indices]
     assert [n for n, _ in main] == [n for i, n in enumerate(names) if i not in indices]
     assert all(t is dict(weights)[n] for n, t in main + draft)
@@ -2860,14 +2900,20 @@ def test_split_updated_weights(weight_update_agent, method, enabled, indices, pr
 def test_update_routes_before_renaming(weight_update_agent, monkeypatch, entry, prefix, bucket_kind):
     agent = weight_update_agent
     loaded = {'main': [], 'draft': []}
+    events = []
 
     def model(tag):
-        return SimpleNamespace(rename_weight=lambda n: 'renamed.' + n,
-                               load_weights=lambda weights: loaded[tag].extend(weights))
+        def load(weights):
+            events.append(tag)
+            loaded[tag].extend(weights)
+
+        return SimpleNamespace(named_modules=lambda: (), rename_weight=lambda n: 'renamed.' + n,
+                               load_weights=load)
 
     main, draft = model('main'), model('draft')
     agent.patched_model = SimpleNamespace(get_model=lambda: main)
     agent.spec_agent.get_model = lambda: draft
+    agent.spec_agent.draft_context = nullcontext
     expected = {'main': [('lm_head.weight', torch.tensor([1.]))],
                 'draft': [(f'{prefix}5.enorm.weight', torch.tensor([2.]))]}
     if bucket_kind in ('draft_only', 'empty'):
@@ -2878,16 +2924,23 @@ def test_update_routes_before_renaming(weight_update_agent, monkeypatch, entry, 
     if entry == 'update_params':
         bucket = FlattenedTensorBucket(named_tensors=weights)
         agent.all_context = nullcontext
-        agent._update_params_ipc_tensor = bucket.get_flattened_tensor() if weights else None
-        agent._update_params_ipc_event = Mock()
+        agent._updater.direct.tensor = bucket.get_flattened_tensor() if weights else None
+        agent._updater.direct.event = Mock()
+        agent._updater.direct.event.wait.side_effect = lambda: events.append('wait')
+        agent._updater.direct.event.record.side_effect = lambda: events.append('record')
         monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
         payload = pybase64.b64encode(pickle.dumps({'metadata': bucket.metadata})).decode()
         agent.update_params(UpdateParamsRequest(serialized_named_tensors=payload,
                                                 load_format='flattened_bucket', finished=False))
-        assert agent._update_params_ipc_event.record.call_count == sum(bool(v) for v in expected.values())
+        assert agent._updater.direct.event.record.call_count == int(bool(weights))
     else:
         # NCCL and checkpoint-engine IPC use this upstream shared loader.
-        agent._load_updated_weight_bucket(weights, 'test')
+        agent._updater.load(agent._update_target(), 'test', weights)
+    routes = [tag for tag in expected if expected[tag]]
+    if entry == 'update_params':
+        assert events == (['wait'] if routes else []) + routes + (['record'] if routes else [])
+    else:
+        assert events == routes
     for tag, expected_weights in expected.items():
         assert len(loaded[tag]) == len(expected_weights)
         for (actual_name, actual_tensor), (name, tensor) in zip(loaded[tag], expected_weights):
@@ -2932,7 +2985,7 @@ def test_checkpoint_engine_final_extraction_failure_never_commits(monkeypatch, g
         ctx.setsockopt(zmq.RCVTIMEO, 5000)
         ps.setsockopt(zmq.RCVTIMEO, 5000)
         ps.bind(endpoint)
-        agent._checkpoint_engine_zmq_ctx = ctx
+        agent._updater.checkpoint.context = ctx
         request = UpdateWeightsFromIPCRequest(zmq_handles={'GPU-test': endpoint}, weight_version='v2')
         result = pool.submit(agent.update_weights_from_ipc, request)
         ps.send_pyobj(())
@@ -2952,3 +3005,101 @@ def test_checkpoint_engine_final_extraction_failure_never_commits(monkeypatch, g
     assert 'module_update_weights' not in events
     assert extra['weight_version'] == 'v1'
     assert not agent.can_reuse_weight_version('v1') and not agent.can_reuse_weight_version('v2')
+
+
+@pytest.mark.parametrize('first_version,last_version', [(None, 'step-1'), (None, None), ('step-1', 'step-1'),
+                                                     ('step-1', 'different')])
+def test_direct_empty_final_bucket_commits_prior_writes_once(monkeypatch, first_version, last_version):
+    from lmdeploy.pytorch.models.checkpoint_schema import CheckpointSchema
+    from lmdeploy.pytorch.weight_sync.receipt import WeightUpdateReceipt
+    from lmdeploy.pytorch.weight_sync.sleep_wakeup import SleepWakePhase
+
+    a = _weight_worker()
+    model = torch.nn.Linear(1, 1, bias=False)
+    model.load_weights = lambda weights: model.weight.copy_(next(weights)[1])
+    a.patched_model = SimpleNamespace(get_model=lambda: model)
+    a.spec_agent = SimpleNamespace(get_model=lambda: None)
+    a.spec_agent.split_updated_weights = lambda weights: (weights, [])
+    a.cache_config = SimpleNamespace(kv_transfer_config=None)
+    a._cycle.phase, a._cycle.transfer = SleepWakePhase.UPDATING_WEIGHTS, ('direct', None)
+    receipt = WeightUpdateReceipt(CheckpointSchema.build({'weight': ((1, 1), torch.float32)}), None)
+    a._cycle.receipt = receipt
+    a.all_context = nullcontext
+    a._store.publish = Mock()
+    a._updater.direct.event = Mock()
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
+    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+    for final in (False, True):
+        bucket = FlattenedTensorBucket(named_tensors=[] if final else [('weight', torch.full((1, 1), 7.))])
+        if not final:
+            a._updater.direct.tensor = bucket.get_flattened_tensor()
+        payload = pybase64.b64encode(pickle.dumps({'metadata': bucket.metadata})).decode()
+        request = UpdateParamsRequest(serialized_named_tensors=payload, load_format='flattened_bucket',
+                                      finished=final, weight_version=last_version if final else first_version)
+        if final and first_version and last_version != first_version:
+            with pytest.raises(ValueError, match='Conflicting weight_version'):
+                a.update_params(request)
+            assert a._cycle.phase is SleepWakePhase.FAILED and not receipt.finished
+            a._store.publish.assert_not_called()
+            return
+        a.update_params(request)
+        assert receipt.finished is final
+        if not final:
+            a._store.publish.assert_not_called()
+    assert model.weight.item() == 7 and a._cycle.phase is SleepWakePhase.WEIGHTS_READY and a._cycle.receipt is None
+    a._store.publish.assert_called_once_with(a.cache_config, a.kv_connector, a.dist_config, a.dist_ctx,
+                                             version=last_version, local_error=None)
+
+
+def test_two_level2_rebuilds_do_not_retain_old_update_targets(monkeypatch):
+    import gc
+    import weakref
+
+    from lmdeploy.pytorch.weight_sync.sleep_wakeup import SleepWakeupState
+
+    worker = _weight_worker()
+    worker.all_context = nullcontext
+    worker.memdecode_agent = None
+    worker.dist_config.dp = 1
+    worker.cache_config = SimpleNamespace(kv_transfer_config=None)
+    worker.misc_config = SimpleNamespace(empty_init=False)
+    worker.spec_agent = SimpleNamespace(get_model=lambda: None, cache_config=None, build_model=lambda *a, **k: None,
+                                        split_updated_weights=lambda weights: (weights, []))
+    worker.build_model_ctx = None
+    worker._cache_plan_block_nbytes = (1, 0)
+    worker.build_cache_plans = lambda *args: (1, 0, 0)
+    worker.build_graph_runner = lambda: None
+    worker.shutdown_kv_connector = worker.reset_graph_runner = worker.reset_runtime_state = lambda: None
+    worker.build_cache_engine = lambda: None
+    worker.warmup = lambda: None
+    worker.state = SleepWakeupState()
+    worker._updater.checkpoint.context = context = object()
+    worker._updater.broadcast.groups['trainer'] = sentinel = object()
+
+    class Model(torch.nn.Linear):
+        def load_weights(self, weights):
+            for name, tensor in weights:
+                getattr(self, name).copy_(tensor)
+
+    def build():
+        model = Model(1, 1, bias=False)
+        worker.patched_model = SimpleNamespace(get_model=lambda: model)
+
+    worker._build_model = build
+    worker.build_model()
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
+    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+    for value in (2., 5.):
+        old = weakref.ref(worker.patched_model.get_model())
+        worker._updater.prefixes[id(old())] = ('stale',)
+        asyncio.run(worker.sleep(2))
+        worker.wakeup(['weights'])
+        gc.collect()
+        assert old() is None and not worker._updater.prefixes
+        assert worker._updater.checkpoint.context is context
+        assert worker._updater.broadcast.groups['trainer'] is sentinel
+        with torch.inference_mode():
+            worker._updater.load(worker._update_target(), 'test', [('weight', torch.full((1, 1), value))])
+        assert worker.patched_model.get_model().weight.item() == value
+        worker.wakeup(['kv_cache'])
+        assert not worker.state.is_sleeping

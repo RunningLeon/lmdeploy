@@ -8,6 +8,7 @@ from lmdeploy.pytorch.config import QuantizationConfig
 from lmdeploy.pytorch.distributed import get_dist_manager
 from lmdeploy.pytorch.engine.input_process import BaseModelInputProcessor
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, StepContext
+from lmdeploy.pytorch.models.checkpoint_schema import get_checkpoint_weight_schema
 from lmdeploy.pytorch.models.patch import get_build_model_context
 from lmdeploy.pytorch.multimodal.data_type import MultiModalData
 from lmdeploy.pytorch.nn.embedding import ParallelEmbedding
@@ -32,6 +33,13 @@ class BaseModelMetaProcessor:
 
 
 class DeployModelMixin:
+
+    get_checkpoint_weight_schema = get_checkpoint_weight_schema
+
+    def fully_reloaded_parameter_names(self) -> Iterable[str]:
+        """Local parameters fully overwritten by the first complete weight
+        update."""
+        return ()
 
     def forward(self, *args, **kwargs):
         """Forward of model."""

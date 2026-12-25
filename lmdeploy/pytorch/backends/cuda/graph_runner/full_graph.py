@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
+from dataclasses import fields, is_dataclass
 from typing import TYPE_CHECKING, Any
+from weakref import ref
 
 import torch
 from packaging import version
@@ -19,6 +21,20 @@ if TYPE_CHECKING:
     from lmdeploy.pytorch.model_inputs import StepContextManager
 
 logger = get_logger('lmdeploy')
+
+
+def _buffers(value):
+    if isinstance(value, torch.Tensor):
+        return (value.data_ptr(), value.dtype, tuple(value.shape), value.stride())
+    if isinstance(value, dict):
+        return {key: _buffers(t) for key, t in value.items()}
+    if isinstance(value, (tuple, list)):
+        return tuple(map(_buffers, value))
+    if is_dataclass(value):
+        return type(value), tuple(_buffers(getattr(value, field.name)) for field in fields(value))
+    if value is None or isinstance(value, (bool, int, float, str, torch.dtype, torch.device)):
+        return value
+    raise TypeError(f'Unknown CUDA graph buffer: {type(value).__name__}')
 
 
 @functools.lru_cache
@@ -152,6 +168,17 @@ class CUDASingleGraphRunner:
         self._use_graph = not fake_capture
         logger.info(f'Initialized CUDASingleGraphRunner with max_batches={max_batches}, max_tokens={max_tokens}, '
                     f'num_blocks={num_blocks}, is_decoding={is_decoding}, use_graph={self._use_graph}')
+
+    def capture_snapshot(self):
+        if self._graph is None or not self._use_graph:
+            return None
+        meta = self.meta
+        try:
+            buffers = _buffers((meta.input_buffers, meta.output_buffers, meta.step_meta_buffers,
+                                meta.ssm_state_id_buffers, self._moe_valid_token_count))
+        except TypeError:
+            return None
+        return ref(self._graph), buffers
 
     @record_function('capture_cudagraph')
     def capture(self, **kwargs):

@@ -237,6 +237,9 @@ class ExecutorBase:
         state."""
         raise NotImplementedError
 
+    async def sleep_admission_error(self, level: int):
+        raise NotImplementedError('Not Implemented.')
+
     async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
         raise NotImplementedError('Not Implemented.')

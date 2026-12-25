@@ -132,6 +132,11 @@ class UniExecutor(ExecutorBase):
         """Check the requested Store version on the local model agent."""
         return self.model_agent.can_reuse_weight_version(weight_version)
 
+    async def sleep_admission_error(self, level: int):
+        if level == 2 and self.device_type == 'cuda':
+            return ['CUDA level-2 sleep requires a full weight update on the Ray executor; use level 1 instead.']
+        return [self.model_agent.sleep_admission_error(level)]
+
     async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
         if weight_version is None:

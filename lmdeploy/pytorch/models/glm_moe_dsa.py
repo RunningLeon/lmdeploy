@@ -21,6 +21,7 @@ from .deepseek_v32 import (
     LayerNorm,
     rotate_activation,
 )
+from .glm_schema import target_schema
 from .patch import add_prefix, get_build_model_context
 from .utils.cudagraph import PiecewiseCudaGraphMixin
 
@@ -385,6 +386,8 @@ class GlmMoeDsaModel(DeepseekV32Model):
 
 
 class GlmMoeDsaForCausalLM(DeepseekV32ForCausalLM, PiecewiseCudaGraphMixin):
+
+    get_checkpoint_weight_schema = target_schema
     model_cls = GlmMoeDsaModel
 
     def load_weights(self, weights):

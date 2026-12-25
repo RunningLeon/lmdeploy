@@ -2087,6 +2087,8 @@ def test_rl_failed_commit_then_full_refresh_restores_only_new_routes(tmp_path, m
                  store_routed_experts=True)
     monkeypatch.setattr(worker_module, '_get_local_hostname', lambda: 'localhost')
     agent = module.BaseModelAgent.__new__(module.BaseModelAgent)
+    agent._init_weight_sync()
+    agent.model_config = None
     agent.cache_config = cfg
     agent.state = module.SleepWakeupState(is_sleeping=False)
     agent.dist_config = SimpleNamespace(world_size=2, dp=1)
@@ -2141,7 +2143,7 @@ def test_rl_failed_commit_then_full_refresh_restores_only_new_routes(tmp_path, m
         wire = dict(metadata=bucket.get_metadata())
         if weights:
             if ipc_bucket_handle is None:
-                agent._update_params_ipc_tensor = bucket.get_flattened_tensor()
+                agent._updater.direct.tensor = bucket.get_flattened_tensor()
             else:
                 wire['flattened_tensor'] = ipc_bucket_handle(bucket.get_flattened_tensor())
         payload = base64.b64encode(pickle.dumps(wire)).decode()
