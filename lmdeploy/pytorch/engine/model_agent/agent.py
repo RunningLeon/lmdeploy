@@ -711,6 +711,10 @@ class BaseModelAgent:
     def reset_runtime_state(self):
         """Discard request-local decode and chunk state after sleep cancels
         sessions."""
+        transaction = getattr(self, '_v4_speculative_state_transaction', None)
+        if transaction is not None:
+            self._finish_v4_speculative_state_transaction(
+                transaction['q_seqlens'])
         self.step_inputs = self.strategy_factory.build_step_inputs()
         self._decode_block_buffer = None
         self.ssm_state_cursor = None
@@ -798,7 +802,7 @@ class BaseModelAgent:
             with prefill_preparation_scope():
                 for num_tokens in tqdm(token_sizes, desc='Warming up prefill', disable=self.rank != 0):
                     inputs = self._make_prefill_warmup_inputs(1, num_tokens)
-                    if self.dist_config.dp > 1 and self.backend_config.moe_backend == 'deepgemm_mega_moe':
+                    if self.dist_config.dp > 1 and self.backend_config.moe_backend != 'default':
                         inputs.build_dp_meta([inputs.input_ids.numel()] * self.dist_config.world_size)
                     start = time.perf_counter()
                     logger.debug('Warmup prefill num_tokens=%d start.', num_tokens)
@@ -808,7 +812,7 @@ class BaseModelAgent:
                                  time.perf_counter() - start)
         else:
             batch_size = self.cache_config.max_batches
-            if self.dist_config.dp > 1 and self.backend_config.moe_backend == 'deepgemm_mega_moe':
+            if self.dist_config.dp > 1 and self.backend_config.moe_backend != 'default':
                 batch_size = min(batch_size, self.cache_config.max_prefill_token_num)
             inputs = self._make_prefill_warmup_inputs(batch_size)
             if self.dist_config.dp > 1:
@@ -991,26 +995,27 @@ class BaseModelAgent:
             # the ordinary all/sampling-logits projection below.
             ret['logits'] = self._get_input_logits(ret['hidden_states'][0], inputs)
             return ret
+        except BaseException:
+            # No rejection decision exists when the target path fails. Undo
+            # every speculative row before leaving the agent reusable.
+            self._finish_v4_speculative_state_transaction(
+                inputs.seq_length)
+            raise
 
-        if not return_logits:
-            ret = self._postprocess_forward_output(ret, inputs)
-
-        if memdecode_agent is not None:
-            base_hidden_states = ret['hidden_states']
-            base_logits = self.get_logits(base_hidden_states)
-
-            return await memdecode_agent.fuse_with_base(
-                inputs=inputs,
-                base_output=ret,
-                base_logits=base_logits,
-                postprocess_output=self._postprocess_forward_output,
-            )
-
-        hidden_states, ret = self.spec_agent.update_main_model_outputs(ret, inputs)
-
-        logits = self.get_logits(hidden_states)
-        ret['logits'] = logits
-        return ret
+    def _finish_v4_speculative_state_transaction(
+            self, num_rejected_tokens: torch.Tensor | None):
+        """Commit accepted V4 verifier rows and restore its rejected tail."""
+        transaction = getattr(self, '_v4_speculative_state_transaction', None)
+        if transaction is None:
+            return
+        if num_rejected_tokens is None:
+            raise RuntimeError(
+                'Missing rejection counts for a pending V4 transaction.')
+        try:
+            self.state_cache_engine.finish_v4_speculative_transaction(
+                transaction, num_rejected_tokens)
+        finally:
+            self._v4_speculative_state_transaction = None
 
     def _get_outputs_with_logprobs(
         self,

@@ -49,7 +49,9 @@ def prepare_dspark_hf_config(config: Any) -> Any:
     Transformers' Speculators config keeps the Qwen draft backbone under
     ``transformer_layer_config``.  LMDeploy model builders consume a flat
     config, so copy that transformer metadata onto the outer config while
-    retaining DSpark-specific fields.
+    retaining DSpark-specific fields.  Bundled DeepSeek-V4 checkpoints keep
+    their target config; normalize nested DSpark metadata to the prefixed
+    fields consumed by their model builder before overriding architecture.
     """
     _reject_v4(config)
     from ..models.deepseek_v41.dspark_config import is_deepseek_v41_bundled_dspark, prepare_v41_dspark_hf_config
@@ -143,15 +145,28 @@ def parse_dspark_config(draft_hf_config: Any, num_speculative_tokens: int, targe
         or _get(draft_hf_config, 'transformer_layer_config', None) is not None
         or 'DSparkDraftModel' in architectures))
     nested_dspark = _as_dict(_get(draft_hf_config, 'dspark_config', None))
-    block_capacity = _get(draft_hf_config, 'block_size', None)
-    mask_token_id = _get(draft_hf_config, 'mask_token_id',
-                         nested_dspark.get('mask_token_id'))
-    layer_ids = _get(draft_hf_config, 'target_layer_ids', None)
-    markov_rank = _get(draft_hf_config, 'markov_rank',
-                       nested_dspark.get('markov_rank'))
-    markov_head_type = _get(draft_hf_config, 'markov_head_type',
-                            nested_dspark.get('markov_head_type', 'vanilla'))
-    sample_from_anchor = _get(draft_hf_config, 'sample_from_anchor', None)
+    if bundled:
+        block_capacity = _get(draft_hf_config, 'dspark_block_size',
+                              nested_dspark.get('block_size'))
+        mask_token_id = _get(draft_hf_config, 'dspark_noise_token_id',
+                             nested_dspark.get('mask_token_id'))
+        layer_ids = _get(draft_hf_config, 'dspark_target_layer_ids',
+                         nested_dspark.get('target_layer_ids'))
+        markov_rank = _get(draft_hf_config, 'dspark_markov_rank',
+                           nested_dspark.get('markov_rank'))
+        markov_head_type = _get(draft_hf_config, 'dspark_markov_head_type',
+                                nested_dspark.get('markov_head_type', 'vanilla'))
+        sample_from_anchor = _get(draft_hf_config, 'sample_from_anchor', nested_dspark.get('sample_from_anchor', True))
+    else:
+        block_capacity = _get(draft_hf_config, 'block_size', None)
+        mask_token_id = _get(draft_hf_config, 'mask_token_id',
+                             nested_dspark.get('mask_token_id'))
+        layer_ids = _get(draft_hf_config, 'target_layer_ids', None)
+        markov_rank = _get(draft_hf_config, 'markov_rank',
+                           nested_dspark.get('markov_rank'))
+        markov_head_type = _get(draft_hf_config, 'markov_head_type',
+                                nested_dspark.get('markov_head_type', 'vanilla'))
+        sample_from_anchor = _get(draft_hf_config, 'sample_from_anchor', None)
     if sample_from_anchor is None:
         bonus_anchor = _get(draft_hf_config, 'dspark_bonus_anchor', False)
         if bonus_anchor is not None and not isinstance(bonus_anchor, bool):
@@ -246,7 +261,7 @@ def validate_dspark_target_config(
         _get(draft_hf_config, 'speculators_model_type', None) == 'dspark'
         or _get(draft_hf_config, 'transformer_layer_config', None) is not None
         or 'DSparkDraftModel' in architectures)
-    native = not raw_speculators
+    native_or_bundled = not raw_speculators
 
     expected_hidden_size = _get(draft_hf_config, 'target_hidden_size', None)
     draft_hidden_size = _get(draft_hf_config, 'hidden_size', None)
@@ -264,7 +279,7 @@ def validate_dspark_target_config(
     # Markov embeddings consume target token IDs, even with a reduced output vocabulary.
     markov_vocab_size = _get(draft_hf_config, 'vocab_size', None)
     expected_vocab_size = _get(draft_hf_config, 'target_vocab_size', None)
-    if expected_vocab_size is None and native:
+    if expected_vocab_size is None and native_or_bundled:
         expected_vocab_size = markov_vocab_size
     target_vocab_size = _get(target_hf_config, 'vocab_size', None)
     if (expected_vocab_size is not None and target_vocab_size is not None

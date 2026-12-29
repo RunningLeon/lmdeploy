@@ -9,7 +9,8 @@ from lmdeploy.pytorch.backends.cuda.graph_runner.full_graph import CUDASingleGra
 from lmdeploy.pytorch.backends.cuda.token_dispatcher import DeepEPTokenDispatcherLowLatency
 
 
-@pytest.mark.parametrize(('has_dp_meta', 'deepep_enabled'), [(False, True), (True, False), (True, True)])
+@pytest.mark.parametrize(('has_dp_meta', 'deepep_enabled'),
+                         [(False, True), (True, False), (True, True), (False, False)])
 def test_full_graph_rebinds_dummy_and_unpadded_count(has_dp_meta, deepep_enabled, monkeypatch):
     """Changing a Python dummy flag must change an already-captured graph."""
     import lmdeploy.pytorch.backends.cuda.graph_runner.full_graph as full_graph

@@ -10,7 +10,7 @@ import triton.language as tl
 def _build_decode_window_sparse_indices_kernel(
     kv_seqlens,
     start_pos,
-    is_padded,
+    slot,
     indices,
     topk_length,
     window_pos,
@@ -31,7 +31,9 @@ def _build_decode_window_sparse_indices_kernel(
 
     kv_len = tl.load(kv_seqlens + batch).to(tl.int32)
     seq_start = tl.load(start_pos + batch).to(tl.int32)
-    padded = tl.load(is_padded + batch)
+    cur_slot = tl.load(slot + batch).to(tl.int64)
+    padded = cur_slot < 0
+    safe_slot = tl.maximum(cur_slot, 0)
     window_len = tl.minimum(kv_len, WINDOW_SIZE)
     first_abs_pos = kv_len - window_len
     valid = offs < window_len
@@ -47,7 +49,7 @@ def _build_decode_window_sparse_indices_kernel(
         tl.store(disabled_topk_length + batch, tl.where(padded, 1, 0))
         tl.store(
             disabled_indices + batch * stride_di_b + offs * stride_di_k,
-            -1,
+            tl.where(padded & (offs == 0), 0, -1),
             mask=offs < BLOCK,
         )
 
@@ -55,8 +57,9 @@ def _build_decode_window_sparse_indices_kernel(
 def build_decode_window_sparse_indices(
     kv_seqlens: torch.Tensor,
     start_pos: torch.Tensor,
-    is_padded: torch.Tensor,
+    slot: torch.Tensor,
     window_size: int,
+    ring_storage_capacity: int | None = None,
     block: int = 128,
     ring_capacity: int | None = None,
 ):
@@ -74,6 +77,11 @@ def build_decode_window_sparse_indices(
     """
     ring_cap = window_size if ring_capacity is None else int(ring_capacity)
     bsz = kv_seqlens.numel()
+    if ring_storage_capacity is None:
+        ring_storage_capacity = window_size
+    if ring_storage_capacity < window_size:
+        raise ValueError('V4 ring storage capacity must be at least the logical window size, '
+                         f'got {ring_storage_capacity} < {window_size}.')
     padded_window_size = triton.cdiv(window_size, block) * block
     indices = torch.empty((bsz, 1, padded_window_size), dtype=torch.int32, device=kv_seqlens.device)
     topk_length = torch.empty((bsz, ), dtype=torch.int32, device=kv_seqlens.device)
@@ -87,7 +95,7 @@ def build_decode_window_sparse_indices(
     _build_decode_window_sparse_indices_kernel[grid](
         kv_seqlens,
         start_pos,
-        is_padded,
+        slot,
         indices,
         topk_length,
         window_pos,
@@ -111,6 +119,7 @@ def build_decode_window_sparse_indices(
 def _build_decode_compressed_sparse_indices_kernel(
     logical_topk,
     block_offsets,
+    row_is_padded,
     out,
     stride_l_b,
     stride_l_k,
@@ -118,20 +127,23 @@ def _build_decode_compressed_sparse_indices_kernel(
     stride_bo_i,
     stride_o_b,
     stride_o_k,
+    QUERY_LEN: tl.constexpr,
     TOPK: tl.constexpr,
     PADDED_TOPK: tl.constexpr,
     NUM_BLOCKS,
     BLOCK_SIZE: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
+    HAS_PADDED: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    batch = tl.program_id(0)
+    row = tl.program_id(0)
+    batch = row // QUERY_LEN
     tile = tl.program_id(1)
     offs = tile * BLOCK + tl.arange(0, BLOCK)
     valid_col = offs < TOPK
 
     logical = tl.load(
-        logical_topk + batch * stride_l_b + offs * stride_l_k,
+        logical_topk + row * stride_l_b + offs * stride_l_k,
         mask=valid_col,
         other=-1,
     ).to(tl.int64)
@@ -152,9 +164,12 @@ def _build_decode_compressed_sparse_indices_kernel(
     phys_indices = phys_block * entries_per_block + block_off
     valid = valid_col & (logical >= 0) & block_idx_valid & (phys_block >= 0)
     vals = tl.where(valid, phys_indices, -1).to(tl.int32)
+    if HAS_PADDED:
+        padded = tl.load(row_is_padded + row)
+        vals = tl.where(padded & (offs == 0), 0, vals)
 
     tl.store(
-        out + batch * stride_o_b + offs * stride_o_k,
+        out + row * stride_o_b + offs * stride_o_k,
         vals,
         mask=offs < PADDED_TOPK,
     )
@@ -165,6 +180,8 @@ def build_decode_compressed_sparse_indices(
     block_offsets: torch.Tensor,
     block_size: int,
     compress_ratio: int,
+    query_len: int = 1,
+    row_is_padded: torch.Tensor | None = None,
     block: int = 128,
 ) -> torch.Tensor:
     """Convert decode compressed logical topk to padded physical indices.
@@ -173,18 +190,27 @@ def build_decode_compressed_sparse_indices(
     FlashMLA index padding. ``logical_topk`` is expected in
     ``[bsz, 1, topk]`` form from the V4 indexer.
     """
+    if logical_topk.dim() == 2:
+        logical_topk = logical_topk.unsqueeze(1)
     assert logical_topk.dim() == 3
-    bsz = logical_topk.size(0)
+    num_rows = logical_topk.size(0)
+    if query_len < 1 or num_rows % query_len:
+        raise ValueError(f'Invalid rectangular compressed-index shape: rows={num_rows}, query_len={query_len}.')
+    if block_offsets.size(0) != num_rows // query_len:
+        raise ValueError('block_offsets batch does not match compressed-index rows/query_len.')
+    if row_is_padded is not None and row_is_padded.numel() != num_rows:
+        raise ValueError('row_is_padded must have one entry per compressed-index row.')
     topk = logical_topk.size(-1)
     padded_topk = triton.cdiv(topk, block) * block
-    out = torch.empty((bsz, 1, padded_topk), dtype=torch.int32, device=logical_topk.device)
-    if bsz == 0:
+    out = torch.empty((num_rows, 1, padded_topk), dtype=torch.int32, device=logical_topk.device)
+    if num_rows == 0:
         return out
 
-    grid = (bsz, triton.cdiv(padded_topk, block))
+    grid = (num_rows, triton.cdiv(padded_topk, block))
     _build_decode_compressed_sparse_indices_kernel[grid](
         logical_topk,
         block_offsets,
+        row_is_padded,
         out,
         stride_l_b=logical_topk.stride(0),
         stride_l_k=logical_topk.stride(2),
@@ -192,11 +218,13 @@ def build_decode_compressed_sparse_indices(
         stride_bo_i=block_offsets.stride(1),
         stride_o_b=out.stride(0),
         stride_o_k=out.stride(2),
+        QUERY_LEN=query_len,
         TOPK=topk,
         PADDED_TOPK=padded_topk,
         NUM_BLOCKS=block_offsets.size(1),
         BLOCK_SIZE=block_size,
         COMPRESS_RATIO=compress_ratio,
+        HAS_PADDED=row_is_padded is not None,
         BLOCK=block,
     )
     return out
@@ -204,24 +232,31 @@ def build_decode_compressed_sparse_indices(
 
 @triton.jit(do_not_specialize=['stride_bo_b', 'stride_bo_i', 'stride_o_b', 'stride_o_k', 'NUM_BLOCKS'])
 def _build_decode_prefix_compressed_sparse_indices_kernel(
-    num_compressed,
+    row_lengths,
     block_offsets,
+    row_is_padded,
     out,
     stride_bo_b,
     stride_bo_i,
     stride_o_b,
     stride_o_k,
+    QUERY_LEN: tl.constexpr,
+    INPUT_IS_TOKEN_LENGTH: tl.constexpr,
     TOPK: tl.constexpr,
     NUM_BLOCKS,
     BLOCK_SIZE: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
+    HAS_PADDED: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    batch = tl.program_id(0)
+    row = tl.program_id(0)
+    batch = row // QUERY_LEN
     tile = tl.program_id(1)
     offs = tile * BLOCK + tl.arange(0, BLOCK)
 
-    row_topk = tl.load(num_compressed + batch).to(tl.int32)
+    row_topk = tl.load(row_lengths + row).to(tl.int32)
+    if INPUT_IS_TOKEN_LENGTH:
+        row_topk = row_topk // COMPRESS_RATIO
     logical = offs.to(tl.int64)
     token_positions = logical * COMPRESS_RATIO
     block_idx = token_positions // BLOCK_SIZE
@@ -238,7 +273,10 @@ def _build_decode_prefix_compressed_sparse_indices_kernel(
     phys_indices = phys_block * entries_per_block + block_off
     valid = (offs < row_topk) & block_idx_valid
     vals = tl.where(valid, phys_indices, -1).to(tl.int32)
-    tl.store(out + batch * stride_o_b + offs * stride_o_k, vals, mask=offs < TOPK)
+    if HAS_PADDED:
+        padded = tl.load(row_is_padded + row)
+        vals = tl.where(padded & (offs == 0), 0, vals)
+    tl.store(out + row * stride_o_b + offs * stride_o_k, vals, mask=offs < TOPK)
 
 
 def build_decode_prefix_compressed_sparse_indices(
@@ -247,33 +285,70 @@ def build_decode_prefix_compressed_sparse_indices(
     block_size: int,
     compress_ratio: int,
     max_topk: int | None = None,
+    query_len: int = 1,
+    input_is_token_length: bool = False,
+    row_is_padded: torch.Tensor | None = None,
     block: int = 128,
 ) -> torch.Tensor:
     """Build physical padded decode indices for full-prefix compressed KV."""
     if max_topk is None:
         max_topk = max(block_offsets.size(1) * block_size // compress_ratio, 1)
     padded_topk = triton.cdiv(max_topk, block) * block
-    bsz = num_compressed.numel()
-    out = torch.empty((bsz, 1, padded_topk), dtype=torch.int32, device=num_compressed.device)
-    if bsz == 0:
+    num_rows = num_compressed.numel()
+    if query_len < 1 or num_rows % query_len:
+        raise ValueError(f'Invalid rectangular prefix-index shape: rows={num_rows}, query_len={query_len}.')
+    if block_offsets.size(0) != num_rows // query_len:
+        raise ValueError('block_offsets batch does not match prefix-index rows/query_len.')
+    if row_is_padded is not None and row_is_padded.numel() != num_rows:
+        raise ValueError('row_is_padded must have one entry per prefix-index row.')
+    out = torch.empty((num_rows, 1, padded_topk), dtype=torch.int32, device=num_compressed.device)
+    if num_rows == 0:
         return out
 
-    grid = (bsz, triton.cdiv(padded_topk, block))
+    grid = (num_rows, triton.cdiv(padded_topk, block))
     _build_decode_prefix_compressed_sparse_indices_kernel[grid](
         num_compressed,
         block_offsets,
+        row_is_padded,
         out,
         stride_bo_b=block_offsets.stride(0),
         stride_bo_i=block_offsets.stride(1),
         stride_o_b=out.stride(0),
         stride_o_k=out.stride(2),
+        QUERY_LEN=query_len,
+        INPUT_IS_TOKEN_LENGTH=input_is_token_length,
         TOPK=padded_topk,
         NUM_BLOCKS=block_offsets.size(1),
         BLOCK_SIZE=block_size,
         COMPRESS_RATIO=compress_ratio,
+        HAS_PADDED=row_is_padded is not None,
         BLOCK=block,
     )
     return out
+
+
+def build_rectangular_decode_prefix_compressed_sparse_indices(
+    token_total_lens: torch.Tensor,
+    block_offsets: torch.Tensor,
+    block_size: int,
+    compress_ratio: int,
+    query_len: int,
+    max_topk: int | None = None,
+    row_is_padded: torch.Tensor | None = None,
+    block: int = 128,
+) -> torch.Tensor:
+    """Build full-prefix compressed indices for packed verifier rows."""
+    return build_decode_prefix_compressed_sparse_indices(
+        token_total_lens,
+        block_offsets,
+        block_size,
+        compress_ratio,
+        max_topk=max_topk,
+        query_len=query_len,
+        input_is_token_length=True,
+        row_is_padded=row_is_padded,
+        block=block,
+    )
 
 
 @triton.jit(do_not_specialize=['total_topk', 'padded_topk', 'stride_c_t', 'stride_o_t'])
@@ -298,6 +373,7 @@ def _build_prefill_sparse_indices_kernel(
     COMPRESS_RATIO: tl.constexpr,
     HAS_COMPRESS: tl.constexpr,
     HAS_COMPRESS_TOPK: tl.constexpr,
+    CAUSAL: tl.constexpr,
     BLOCK: tl.constexpr,
     HAS_KV_FLOOR: tl.constexpr = False,
 ):
@@ -344,11 +420,21 @@ def _build_prefill_sparse_indices_kernel(
         vals = tl.where(in_window, vals, comp_vals)
 
         if tile == 0:
-            causal_compressed = (abs_pos + 1) // COMPRESS_RATIO
-            row_topk_length = tl.minimum(WINDOW_SIZE + causal_compressed, padded_topk)
+            if CAUSAL:
+                num_compressed = (abs_pos + 1) // COMPRESS_RATIO
+                row_topk_length = tl.minimum(WINDOW_SIZE + num_compressed,
+                                             padded_topk)
+            else:
+                num_compressed = tl.load(total_lens + seq).to(tl.int32) // COMPRESS_RATIO
+                row_topk_length = tl.minimum(num_vis + num_compressed,
+                                             padded_topk)
             tl.store(topk_length + token, row_topk_length.to(tl.int32))
     elif tile == 0:
-        tl.store(topk_length + token, tl.full((), WINDOW_SIZE, tl.int32))
+        if CAUSAL:
+            row_topk_length = WINDOW_SIZE
+        else:
+            row_topk_length = num_vis
+        tl.store(topk_length + token, row_topk_length.to(tl.int32))
 
     vals = tl.where((vals >= 0) & (offs < total_topk), vals + cu, -1)
     tl.store(out + token * stride_o_t + offs * stride_o_k,
@@ -366,6 +452,8 @@ def build_prefill_sparse_indices(
     compress_ratio: int = 0,
     compress_topk: torch.Tensor | None = None,
     compress_width: int = 0,
+    causal: bool = True,
+    max_q_seqlen: int = 1,
     block: int = 128,
     kv_floor: torch.Tensor | None = None,
 ):
@@ -402,7 +490,10 @@ def build_prefill_sparse_indices(
         stride_c_k = 0
         has_compress_topk = False
 
-    total_topk = window_size + compress_width
+    if not causal and has_compress:
+        raise NotImplementedError('Non-causal V4 sparse prefill does not support compressed KV.')
+    query_width = 0 if causal else max_q_seqlen
+    total_topk = window_size + query_width + compress_width
     padded_topk = triton.cdiv(max(total_topk, 1), block) * block
     out = torch.empty((num_tokens, 1, padded_topk), dtype=torch.int32, device=token_seq.device)
     topk_length = torch.empty((num_tokens, ), dtype=torch.int32, device=token_seq.device)
@@ -438,6 +529,7 @@ def build_prefill_sparse_indices(
         COMPRESS_RATIO=compress_ratio,
         HAS_COMPRESS=has_compress,
         HAS_COMPRESS_TOPK=has_compress_topk,
+        CAUSAL=causal,
         BLOCK=block,
         HAS_KV_FLOOR=has_kv_floor,
     )
