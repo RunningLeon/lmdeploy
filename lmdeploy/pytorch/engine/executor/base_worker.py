@@ -10,6 +10,7 @@ from lmdeploy.pytorch.disagg.conn.protocol import DistServeInitRequest, DistServ
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch
 from lmdeploy.pytorch.distributed import DistContext
 from lmdeploy.pytorch.engine.model_agent import build_model_agent
+from lmdeploy.pytorch.engine.weight_update import WeightUpdateState
 from lmdeploy.utils import get_logger
 
 from .dist_utils import init_process_group, setup_master_addr
@@ -128,6 +129,15 @@ class WorkerWrapperBase:
         """Update params."""
         self.model_agent.update_params(request)
 
+    def get_weight_update_state(self) -> WeightUpdateState:
+        """Return dirty state, committed epoch and outstanding transaction
+        owner."""
+        return self.model_agent.get_weight_update_state()
+
+    def has_dirty_weight_update(self) -> bool:
+        """Whether any worker may have uncommitted in-place writes."""
+        return self.model_agent.has_dirty_weight_update()
+
     def get_checkpoint_engine_status(self):
         """Get local checkpoint-engine readiness."""
         return self.model_agent.get_checkpoint_engine_status()
@@ -140,9 +150,9 @@ class WorkerWrapperBase:
         """Init disaggregated weights-update process group."""
         return self.model_agent.init_weights_update_group(request)
 
-    def update_weights_from_distributed(self, request: Any):
+    def update_weights_from_distributed(self, request: Any, reject_reason: str | None = None):
         """Receive weights through the disaggregated process group."""
-        return self.model_agent.update_weights_from_distributed(request)
+        return self.model_agent.update_weights_from_distributed(request, reject_reason)
 
     def destroy_weights_update_group(self, request: Any):
         """Tear down a previously initialized weights-update process group."""
@@ -165,7 +175,7 @@ class WorkerWrapperBase:
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
-        self.model_agent.wakeup(tags)
+        return self.model_agent.wakeup(tags)
 
     def get_input_processor(self):
         """Build cache engine."""

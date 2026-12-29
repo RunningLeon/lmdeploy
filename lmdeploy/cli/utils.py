@@ -93,18 +93,26 @@ def get_speculative_config(args):
     from lmdeploy.messages import SpeculativeConfig
     speculative_config = None
     dflash_block_size = getattr(args, 'speculative_dflash_block_size', None)
+    enable_av = bool(getattr(args, 'enable_adaptive_verification', False)
+                     or getattr(args, 'speculative_enable_adaptive_verification', False))
+    draft_sample_method = getattr(args, 'speculative_draft_sample_method', None)
+    confidence_threshold = getattr(args, 'speculative_confidence_threshold', None)
     if args.speculative_algorithm is not None:
         speculative_config = SpeculativeConfig(
             method=args.speculative_algorithm,
             model=args.speculative_draft_model,
             num_speculative_tokens=args.speculative_num_draft_tokens,
             dflash_block_size=dflash_block_size,
-            enable_adaptive_verification=getattr(args, 'enable_adaptive_verification', False),
+            enable_adaptive_verification=enable_av,
+            draft_sample_method=draft_sample_method,
+            confidence_threshold=confidence_threshold,
         )
     elif dflash_block_size is not None:
         raise ValueError('--speculative-dflash-block-size requires --speculative-algorithm dflash.')
-    elif getattr(args, 'enable_adaptive_verification', False):
-        raise ValueError('--enable-adaptive-verification requires --speculative-algorithm dflash.')
+    elif enable_av or confidence_threshold is not None or draft_sample_method is not None:
+        raise ValueError(
+            '--enable-adaptive-verification (DFlash2/DSpark adaptive verification / sampling flags) '
+            'requires --speculative-algorithm.')
     return speculative_config
 
 
@@ -615,6 +623,22 @@ class ArgumentHelper:
                                    help='Enable cache and match prefix')
 
     @staticmethod
+    def swa_recovery(parser):
+        """Configure the SWA prefix recovery policy and checkpoint memory
+        tier."""
+        parser.add_argument(
+            '--swa-recovery-policy',
+            choices=['hot_swa_plus_bounded_replay', 'always_bounded_replay', 'exact'],
+            default=None,
+            help='SWA prefix recovery policy for the PyTorch engine. '
+            'When omitted (default: None), update_cache_config resolves it to "exact".')
+        for side in ('encoder', 'decoder'):
+            parser.add_argument(f'--{side}-swa-bounded-replay', choices=['off', 'mask', 'compact'], default=None)
+        parser.add_argument('--hot-swa-pool-backend', choices=['host', 'hbm'], default=None)
+        parser.add_argument('--hot-swa-pool-slots', type=int, default=None)
+        parser.add_argument('--hot-swa-ttl-sec', type=float, default=180.0)
+
+    @staticmethod
     def prefix_cache_state_budget(parser):
         """Add argument prefix_cache_state_budget to parser."""
 
@@ -879,7 +903,7 @@ class ArgumentHelper:
         return parser.add_argument('--logprobs-mode',
                                    type=str,
                                    default=None,
-                                   choices=[None, 'raw_logits', 'raw_logprobs'],
+                                   choices=[None, 'raw_logits', 'raw_logprobs', 'processed_logprobs'],
                                    help='The mode of logprobs.')
 
     @staticmethod
@@ -922,6 +946,16 @@ class ArgumentHelper:
                                    help='Whether to output routed expert ids for replay')
 
     @staticmethod
+    def enable_deterministic(parser):
+        """Add argument enable_deterministic to parser."""
+
+        return parser.add_argument('--enable-deterministic',
+                                   action='store_true',
+                                   default=False,
+                                   help='Enable deterministic execution in the PyTorch engine '
+                                   'for reproducible RL rollouts.')
+
+    @staticmethod
     def add_spec_group(parser):
         spec_group = parser.add_argument_group('Speculative decoding arguments')
         spec_group.add_argument('--speculative-algorithm',
@@ -941,8 +975,13 @@ class ArgumentHelper:
                                 default=1,
                                 help='The number of speculative tokens to generate per step')
 
-        spec_group.add_argument('--enable-adaptive-verification', action='store_true',
-                                help='Verify a per-request prefix of each fixed DFlash2 proposal on Sage2.1-Flash.')
+        spec_group.add_argument(
+            '--enable-adaptive-verification',
+            '--speculative-enable-adaptive-verification',
+            dest='enable_adaptive_verification',
+            action='store_true',
+            default=False,
+            help='Enable adaptive verification width pruning for DFlash2 or DSpark.')
 
         spec_group.add_argument(
             '--speculative-dflash-block-size',
@@ -951,6 +990,19 @@ class ArgumentHelper:
             help='DFlash only. Runtime draft block length, including the current target token. '
             'Overrides --speculative-num-draft-tokens with block_size - 1 proposed tokens and must not exceed '
             'the DFlash checkpoint block_size.')
+
+        spec_group.add_argument(
+            '--speculative-draft-sample-method',
+            type=str,
+            default=None,
+            choices=['greedy', 'probabilistic'],
+            help='DSpark only. Draft proposal sampling method (`probabilistic` default for V4.1, or `greedy`).')
+
+        spec_group.add_argument(
+            '--speculative-confidence-threshold',
+            type=float,
+            default=None,
+            help='DSpark only. Optional survival-probability floor in [0.0, 1.0] for adaptive verification.')
 
         return spec_group
 

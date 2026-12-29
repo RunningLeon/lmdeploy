@@ -29,9 +29,10 @@ class KVBlockLifecycle:
     detached, while an unpinned checkpoint must be released first.
     """
 
-    def __init__(self, allocator: LogicalAllocator, state_checkpoints: StateCheckpointLifecycle):
+    def __init__(self, allocator: LogicalAllocator, state_checkpoints: StateCheckpointLifecycle, hot_swa=None):
         self.allocator = allocator
         self.state_checkpoints = state_checkpoints
+        self.hot_swa = hot_swa
         self.leaves: set[Node] = set()
         self.num_evicted_blocks = 0
 
@@ -68,10 +69,13 @@ class KVBlockLifecycle:
         return (node.block_id >= 0 and len(node.children) == 0
                 and (node.parent is None or node.is_attached()))
 
+    def _is_pinned(self, node: Node) -> bool:
+        return self.state_checkpoints.is_pinned(node) or bool(self.hot_swa and self.hot_swa.index.is_pinned(node))
+
     def _has_reclaimable_ancestor(self, leaf: Node) -> bool:
         """Keep shared checkpoints canonical if pruning cannot free a page."""
         node = leaf.parent
-        while node is not None and node.block_id >= 0 and not self.state_checkpoints.is_pinned(node):
+        while node is not None and node.block_id >= 0 and not self._is_pinned(node):
             if self.allocator.get_ref_count(node.block_id) == 1:
                 return True
             node = node.parent
@@ -88,7 +92,7 @@ class KVBlockLifecycle:
             if not self._is_leaf_eviction_candidate(leaf):
                 self.leaves.discard(leaf)
                 continue
-            if self.state_checkpoints.is_pinned(leaf):
+            if self._is_pinned(leaf):
                 continue
             refs = int(self.allocator.get_ref_count(leaf.block_id))
             if refs != 1 and not allow_referenced:
@@ -101,6 +105,8 @@ class KVBlockLifecycle:
 
         evicted_blocks.append(leaf.block_id)
         self.state_checkpoints.release_checkpoint(leaf)
+        if self.hot_swa is not None:
+            self.hot_swa.index.discard(leaf)
         parent = leaf.parent
         if parent is not None:
             leaf.detach_leaf()
@@ -125,7 +131,7 @@ class KVBlockLifecycle:
             if not self._is_leaf_eviction_candidate(leaf):
                 continue
             node = leaf
-            while not self.state_checkpoints.is_pinned(node):
+            while not self._is_pinned(node):
                 block = node.block_id
                 refs = projected_refs.get(block)
                 if refs is None:

@@ -10,9 +10,11 @@ from ...distributed import get_tp_world_rank
 from ...engine.cache_engine import CacheEngine
 from ...model_inputs import ModelInputs, step_ctx_manager
 from ...strategies.ar_spec.model_agent import ARSpecExtraInputs
+from ...strategies.base.model_agent import effective_accepted_lengths
 from ..block_parallel import context_inputs as prepare_context_inputs
 from ..block_parallel import prepare_query
 from ..packed_verification import PackedVerification, median_latency
+from ..packed_verification import VerificationLayout as PackedVerificationLayout
 from ..proposal import CandidateProposal
 from .base import (
     SPEC_PROPOSERS,
@@ -119,7 +121,8 @@ class DFlash(BaseSpecProposer):
             return None
         query_inputs = self._build_query_inputs(inputs, context_lengths, extra_inputs.next_token_ids,
                                                 query_start_positions=query_start_positions)
-        if self.specdecode_config.enable_adaptive_verification:
+        if (self.specdecode_config.enable_adaptive_verification
+                and getattr(self.specdecode_config, 'method', 'dflash') == 'dflash'):
             # Apply the history to the final query, before DP discards dummy
             # rows. Its width already includes the anchor.
             query_inputs = PackedVerification.profile_kv(query_inputs, cache_engine.cache_config,
@@ -145,10 +148,16 @@ class DFlash(BaseSpecProposer):
 
     def _context_lengths(self, model_inputs: ModelInputs, extra_inputs: ARSpecExtraInputs):
         """Resolve committed context lengths visible to DFlash."""
-        context_lengths = model_inputs.seq_length
-        if extra_inputs.num_rejected_tokens is not None:
-            context_lengths = context_lengths - extra_inputs.num_rejected_tokens.to(context_lengths)
-        return context_lengths
+        if extra_inputs.num_rejected_tokens is None:
+            return model_inputs.seq_length
+        rejected = extra_inputs.num_rejected_tokens.to(dtype=model_inputs.seq_length.dtype)
+        if model_inputs.is_decoding:
+            accepted = getattr(extra_inputs, 'effective_accepted', None)
+            if accepted is not None:
+                return accepted
+            raw = (self.num_speculative_tokens + 1) - rejected
+            return effective_accepted_lengths(raw, getattr(extra_inputs, 'stop_pos', None))
+        return model_inputs.seq_length - rejected
 
     def _query_start_positions(self, model_inputs: ModelInputs, context_lengths: torch.Tensor):
         """Resolve DFlash query start positions without ragged compaction.
@@ -259,7 +268,7 @@ class DFlash(BaseSpecProposer):
         context_lengths = self._context_lengths(model_inputs, extra_inputs)
         if model_inputs.is_decoding:
             layout = getattr(extra_inputs, 'verification_layout', None)
-            if layout is not None:
+            if isinstance(layout, PackedVerificationLayout):
                 # The target produced no hidden states for unverified
                 # suffixes. Materialize precisely the packed query ranges;
                 # rejected trial KV is hidden by the committed history.
@@ -470,7 +479,9 @@ class DFlash(BaseSpecProposer):
             output_draft_ids = model_inputs.input_ids.new_zeros(model_inputs.seq_length.size(0),
                                                                 self.num_speculative_tokens)
         else:
-            kwargs = dict(sampling_inputs=sampling_inputs) if hasattr(self._draft_model(), 'select_proposal') else {}
+            draft_model = self._draft_model()
+            pass_sampling = hasattr(draft_model, 'select_proposal') or hasattr(draft_model, 'sample_proposal')
+            kwargs = dict(sampling_inputs=sampling_inputs) if pass_sampling else {}
             output_draft_ids = await self.propose_block(model_inputs, extra_inputs, proposal_ctx.cache_engine, **kwargs)
 
         return ARSpecExtraInputs(
@@ -479,6 +490,9 @@ class DFlash(BaseSpecProposer):
             next_token_ids=extra_inputs.next_token_ids,
             num_rejected_tokens=extra_inputs.num_rejected_tokens,
             output_token_ids=extra_inputs.output_token_ids,
+            stop_pos=getattr(extra_inputs, 'stop_pos', None),
+            effective_accepted=getattr(extra_inputs, 'effective_accepted', None),
+            swa_stopped=getattr(extra_inputs, 'swa_stopped', None),
             logprobs=extra_inputs.logprobs,
             proposal=extra_inputs.proposal,
         )

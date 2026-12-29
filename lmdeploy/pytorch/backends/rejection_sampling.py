@@ -12,6 +12,8 @@ PLACEHOLDER_TOKEN_ID = -1
 class RejectionSamplingImpl(ABC):
     """Backend implementation of speculative rejection sampling."""
 
+    supports_target_row_map = False
+
     @abstractmethod
     def forward_greedy(
         self,
@@ -38,6 +40,7 @@ class RejectionSamplingImpl(ABC):
         random_offsets: torch.Tensor,
         draft_probs: torch.Tensor | None = None,
         target_probs: torch.Tensor | None = None,
+        greedy_target_token_ids: torch.LongTensor | None = None,
     ) -> tuple[torch.LongTensor, torch.LongTensor, torch.LongTensor]:
         """Verify processed target logits against draft tokens.
 

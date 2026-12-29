@@ -385,7 +385,7 @@ class EngineLoop:
         def __get_logprobs(logprobs, stop_positions, batch_size: int):
             """Get valid logprobs."""
             if logprobs is None:
-                return [None for _ in range(batch_size)]
+                return None
             num_decode_tokens = logprobs.indices.shape[0] // batch_size
             results = [[] for _ in range(batch_size)]
             range_tensor = torch.arange(num_decode_tokens, device=logprobs.indices.device)
@@ -414,9 +414,21 @@ class EngineLoop:
             # Packed scoring rows do not enter generated-row splitting below.
             logprobs = None
 
+        alignment = getattr(getattr(self.scheduler, 'cache_config', None), 'swa_alignment', 0)
+        swa_prefill = (isinstance(alignment, int) and alignment > 0 and model_inputs is not None
+                       and not model_inputs.is_decoding)
         if model_inputs is not None and (model_inputs.is_chunk and not model_inputs.is_last_chunk):
             # chunk long context does not need to update seqs and outputs
             seq = running[0]
+            if swa_prefill:
+                if seq.status != MessageStatus.RUNNING:
+                    return {}
+                # Chunker advanced the host cursor before prefetch, but the
+                # matching GPU output has only now been consumed.
+                pc = seq.prefix_cache
+                if pc.swa_prefill_inflight and seq.num_history_ids >= (
+                        int(model_inputs.history_lengths[0]) + int(model_inputs.seq_length[0])):
+                    pc.swa_prefill_inflight -= 1
             seq.append_routed_experts(all_routed_experts)
             seq.append_logits(logits)
             seq.append_ce_loss(ce_loss, finish=False)
@@ -427,21 +439,49 @@ class EngineLoop:
 
         all_logprobs = __get_logprobs(logprobs, batched_outputs.stop_pos, len(running))
 
-        seq_length = [seq.num_token_ids for seq in running]
+        seq_length = [seq.num_token_ids for seq in running] if logits is not None else None
         is_run = [seq.status == MessageStatus.RUNNING for seq in running]
+        hot = getattr(getattr(self, 'scheduler', None), 'hot_swa', None)
+        hot_cap = getattr(getattr(hot, 'index', None), 'capacity', 0)
+        capture = isinstance(hot_cap, int) and hot_cap > 0 and (model_inputs is None or model_inputs.is_decoding)
+        if capture or swa_prefill:
+            previous = [seq.num_history_ids for seq in running]
         self.seq_strategy.update_running(running=running,
                                          batched_outputs=batched_outputs,
                                          model_inputs=model_inputs,
                                          delta=delta)
+        if swa_prefill:
+            for seq, start, active in zip(running, previous, is_run):
+                pc = seq.prefix_cache
+                if active and pc.swa_prefill_inflight and seq.num_history_ids > start:
+                    pc.swa_prefill_inflight -= 1
         self.scheduler.cache_routed_experts(running)
+        if capture:
+            alignment = self.scheduler.cache_config.swa_alignment
+            for seq, prev, active in zip(running, previous, is_run):
+                if not active:
+                    continue
+                end = seq.num_history_ids
+                if prev // alignment < end // alignment:
+                    seq.prefix_cache.swa_replica_step = end // alignment * alignment
+                    hot.finish(seq)
 
-        # generate output
+        # Count the already-transferred verification rows once for the whole batch.
+        accepted = None
+        if self.config.num_speculative_tokens is not None and model_inputs is None and self.config.enable_metrics:
+            tokens = batched_outputs.next_token_ids.numpy().reshape(len(running), -1)
+            accepted = np.count_nonzero(tokens >= 0, axis=1) - 1
+
+        # Generate output and freeze newly accepted owner blocks before a
+        # response can release its session, including when local APC is off.
         outputs: dict[int, InferOutput] = dict()
         for idx, msg in enumerate(running):
             if not is_run[idx]:
                 continue
             token_ids = msg.generated_ids
             finish = msg.status == MessageStatus.STOPPED or msg.status == MessageStatus.TO_BE_MIGRATED
+            if finish and getattr(getattr(self.scheduler, 'cache_config', None), 'bounded_swa', False) is True:
+                self.scheduler.finish_swa(msg)
             input_logprobs = msg.resp._input_logprobs
             if input_logprobs is None:
                 if not finish and len(token_ids) == 0:
@@ -460,7 +500,7 @@ class EngineLoop:
             # logprobs
             num_logprobs = msg.sampling_param.num_logprobs
             cur_logprobs = None
-            if logprobs is not None and num_logprobs > 0:
+            if logprobs is not None and num_logprobs >= 0:
                 cur_logprobs = list([_dat[:num_logprobs + 1] for _dat in vals_indices]
                                     for vals_indices in all_logprobs[idx])
             if input_logprobs is not None:
@@ -468,13 +508,10 @@ class EngineLoop:
 
             # get spec stats info
             spec_info = None
-            if self.config.num_speculative_tokens is not None and model_inputs is None and self.config.enable_metrics:
-                tokens = batched_outputs.next_token_ids[idx]
+            num_draft_tokens = self.config.num_speculative_tokens
+            if accepted is not None:
+                spec_info = dict(num_draft_tokens=num_draft_tokens, num_accepted_tokens=max(0, int(accepted[idx])))
                 verified_lengths = getattr(batched_outputs, 'verified_lengths', None)
-                # AV trims verification after the full proposal has been drawn.
-                proposed = self.config.num_speculative_tokens
-                accepted = max(0, (tokens > -1).sum().item() - 1)
-                spec_info = dict(num_draft_tokens=proposed, num_accepted_tokens=accepted)
                 if verified_lengths is not None:
                     spec_info['num_verified_tokens'] = int(verified_lengths[idx])
             if TRACE_ENABLED and len(token_ids) and not msg.resp.first_token_timestamp:
@@ -666,6 +703,7 @@ class EngineLoop:
         model_inputs = forward_inputs['inputs']
         delta = forward_inputs['delta']
         trace_batch = forward_inputs.get('prefill_trace')
+        receipt = forward_inputs.get('hot_swa_receipt')
         cache_inputs = forward_inputs['cache_inputs']
         ssm_state_access_id = cache_inputs.ssm_state_access_id if cache_inputs is not None else None
         has_compact_checkpoints = (
@@ -721,8 +759,24 @@ class EngineLoop:
         )
         forward_inputs, next_running = None, None
         try:
-            if not wait_for_handoff:
+            # A speculative next forward could cross another boundary after a
+            # stop and destroy the only uncommitted replica. Defer that prefetch
+            # until this output establishes which rows are still runnable.
+            hot = getattr(getattr(self, 'scheduler', None), 'hot_swa', None)
+            hot_cap = getattr(getattr(hot, 'index', None), 'capacity', 0)
+            hot_active = isinstance(hot_cap, int) and hot_cap > 0
+            protect = False
+            if hot_active and model_inputs is None and delta is not None:
+                align = self.scheduler.cache_config.swa_alignment
+                protect = any(seq.prefix_cache.swa_replica_step > seq.prefix_cache.swa_committed_step
+                              and seq.num_history_ids % align + 2 * delta.max_q_seqlen >= align
+                              for seq in running)
+            if not wait_for_handoff and not protect:
                 forward_inputs, next_running = await self._prefetch_next_inputs()
+            if receipt is not None:
+                await asyncio.shield(receipt)
+                hot.dispatched(cache_inputs.hot_swa_flush_plan + cache_inputs.hot_swa_commit_plan,
+                               cache_inputs.hot_swa_restore_plan)
             out = await self.executor.get_output_async()
         except BaseException as exc:
             discard_prefill(trace_batch, 'output', type(exc).__name__)
@@ -775,6 +829,10 @@ class EngineLoop:
                 self.state_checkpoints.complete_forward(ssm_state_access_id)
         elif has_model_work:
             self.state_checkpoints.unpin_saves(running)
+        if hot_active and model_inputs is None and delta is not None:
+            for seq in running:
+                pc = seq.prefix_cache
+                pc.swa_inflight_tokens = max(0, pc.swa_inflight_tokens - delta.max_q_seqlen)
         step_outputs = self._finish_forward_output(out, running, model_inputs, delta)
         if step_outputs and out.pd_state_ids is not None:
             for index, seq in enumerate(running):
@@ -804,6 +862,8 @@ class EngineLoop:
         # this forward produced no new checkpoint.
         for seq in final_saves.values():
             self.scheduler.decode_checkpoints.save_last(seq)
+        if protect:
+            forward_inputs, next_running = await self._prefetch_next_inputs()
         if step_outputs is not None:
             self.resp_queue.put_nowait(step_outputs)
         # out might come from shared memory, need to explicitly delete to release memory in time
