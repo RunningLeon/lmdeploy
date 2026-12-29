@@ -77,9 +77,9 @@ from lmdeploy.pytorch.kernels.cuda.v4_sparse_indices import (
     build_decode_verify_compressed_sparse_indices,
     build_decode_verify_prefix_compressed_sparse_indices,
     build_decode_verify_window_sparse_indices,
-    build_v41_decode_window_sparse_indices,
     build_prefill_sparse_indices,
     build_prefill_swa_sparse_indices,
+    build_v41_decode_window_sparse_indices,
 )
 from lmdeploy.pytorch.kernels.cuda.v41_indexer import (
     V41_INDEX_MAX_SCORE_BYTES,
@@ -1074,6 +1074,95 @@ def _pad_extra_indices_for_flashmla(indices: torch.Tensor, block: int = 128) -> 
 _DEVICE_NUM_SMS: dict[int, int] = {}
 
 
+if _HAS_TRITON:
+    @triton.jit
+    def _bi_mla_sched_2split_kernel(
+        tlen_ptr,
+        ex_len_ptr,
+        meta_ptr,
+        nsplits_ptr,
+        BSZ: tl.constexpr,
+        NUM_SMS: tl.constexpr,
+    ):
+        sm = tl.program_id(0)
+        if sm == 0:
+            tl.store(nsplits_ptr + 0, 0)
+        if sm < BSZ:
+            tl.store(nsplits_ptr + sm + 1, (sm + 1) * 2)
+
+        m0 = BSZ
+        m1 = 0
+        m2 = 0
+        m3 = 0
+        m4 = 0
+        m5 = 0
+        m6 = 0
+        if 2 * BSZ <= NUM_SMS:
+            if sm < 2 * BSZ:
+                b = sm >> 1
+                split_id = sm & 1
+                nb = (tl.maximum((tl.load(tlen_ptr + b).to(tl.int32) + 63) // 64, 1)
+                      + tl.maximum((tl.load(ex_len_ptr + b).to(tl.int32) + 63) // 64, 1))
+                mid = nb // 2
+                m0 = b
+                m1 = b
+                if split_id == 0:
+                    m2 = 0
+                    m3 = mid
+                    m4 = 0
+                else:
+                    m2 = mid
+                    m3 = nb
+                    m4 = 1
+                m5 = 1
+                m6 = 1
+        else:
+            if sm == 0:
+                nb0 = (tl.maximum((tl.load(tlen_ptr + 0).to(tl.int32) + 63) // 64, 1)
+                       + tl.maximum((tl.load(ex_len_ptr + 0).to(tl.int32) + 63) // 64, 1))
+                m0 = 0
+                m1 = 0
+                m2 = 0
+                m3 = nb0 // 2
+                m4 = 0
+                m5 = 1
+                m6 = 1
+            elif sm < BSZ:
+                b_prev = sm - 1
+                nb_p = (tl.maximum((tl.load(tlen_ptr + b_prev).to(tl.int32) + 63) // 64, 1)
+                        + tl.maximum((tl.load(ex_len_ptr + b_prev).to(tl.int32) + 63) // 64, 1))
+                nb_c = (tl.maximum((tl.load(tlen_ptr + sm).to(tl.int32) + 63) // 64, 1)
+                        + tl.maximum((tl.load(ex_len_ptr + sm).to(tl.int32) + 63) // 64, 1))
+                m0 = b_prev
+                m1 = sm
+                m2 = nb_p // 2
+                m3 = nb_c // 2
+                m4 = 1
+                m5 = 1
+                m6 = 1
+            elif sm == BSZ:
+                b_last = BSZ - 1
+                nb_l = (tl.maximum((tl.load(tlen_ptr + b_last).to(tl.int32) + 63) // 64, 1)
+                        + tl.maximum((tl.load(ex_len_ptr + b_last).to(tl.int32) + 63) // 64, 1))
+                m0 = b_last
+                m1 = b_last
+                m2 = nb_l // 2
+                m3 = nb_l
+                m4 = 1
+                m5 = 1
+                m6 = 1
+
+        base = meta_ptr + sm * 8
+        tl.store(base + 0, m0)
+        tl.store(base + 1, m1)
+        tl.store(base + 2, m2)
+        tl.store(base + 3, m3)
+        tl.store(base + 4, m4)
+        tl.store(base + 5, m5)
+        tl.store(base + 6, m6)
+        tl.store(base + 7, 0)
+
+
 def build_bi_flash_mla_sched_meta(
     flash_mla,
     q_4d: torch.Tensor,
@@ -1084,7 +1173,8 @@ def build_bi_flash_mla_sched_meta(
     extra_indices: torch.Tensor | None = None,
     extra_topk_length: torch.Tensor | None = None,
 ):
-    """Build a fixed 1-split-per-row FlashMLASchedMeta for batch-invariant decode."""
+    """Build a fixed 1-split-per-row FlashMLASchedMeta for batch-invariant
+    decode."""
     bsz, s_q, h_q, _ = q_4d.shape
     device = q_4d.device
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
@@ -1107,6 +1197,17 @@ def build_bi_flash_mla_sched_meta(
         extra_k_cache.shape[1] if extra_k_cache is not None else None,
         extra_indices.shape[-1] if extra_indices is not None else None,
     )
+    if _HAS_TRITON and extra_topk_length is not None and 0 < bsz <= num_sms - 1:
+        meta = torch.empty((num_sms, 8), dtype=torch.int32, device=device)
+        num_splits = torch.empty((bsz + 1, ), dtype=torch.int32, device=device)
+        _bi_mla_sched_2split_kernel[(num_sms, )](
+            topk_length, extra_topk_length, meta, num_splits,
+            BSZ=bsz, NUM_SMS=num_sms, num_warps=1,
+        )
+        sched.tile_scheduler_metadata = meta
+        sched.num_splits = num_splits
+        return sched
+
     nb = torch.clamp((topk_length.to(torch.int32) + 63) // 64, min=1)
     if extra_topk_length is not None:
         nb = nb + torch.clamp((extra_topk_length.to(torch.int32) + 63) // 64, min=1)
@@ -1123,6 +1224,65 @@ def build_bi_flash_mla_sched_meta(
     sched.tile_scheduler_metadata = meta
     sched.num_splits = torch.arange(bsz + 1, dtype=torch.int32, device=device)
     return sched
+
+
+def run_bi_flash_mla_with_kvcache(
+    flash_mla,
+    padded_q: torch.Tensor,
+    k_cache: torch.Tensor,
+    head_dim_v: int,
+    softmax_scale: float,
+    indices: torch.Tensor,
+    attn_sink: torch.Tensor,
+    extra_k_cache: torch.Tensor,
+    extra_indices: torch.Tensor,
+    topk_length: torch.Tensor,
+    extra_topk_length: torch.Tensor,
+) -> torch.Tensor:
+    """Run BI FlashMLA with fixed 2-split per row (single launch up to
+    num_sms-1)."""
+    bsz = padded_q.size(0)
+    device = padded_q.device
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    num_sms = _DEVICE_NUM_SMS.get(dev_idx)
+    if num_sms is None:
+        num_sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
+        _DEVICE_NUM_SMS[dev_idx] = num_sms
+    chunk_max = max(num_sms - 1, 1)
+    if bsz <= chunk_max:
+        sched_meta = build_bi_flash_mla_sched_meta(
+            flash_mla, padded_q, k_cache, indices, topk_length,
+            extra_k_cache=extra_k_cache, extra_indices=extra_indices,
+            extra_topk_length=extra_topk_length)
+        out, _ = flash_mla.flash_mla_with_kvcache(
+            padded_q, k_cache=k_cache, block_table=None, cache_seqlens=None,
+            head_dim_v=head_dim_v, tile_scheduler_metadata=sched_meta,
+            softmax_scale=softmax_scale, causal=False, is_fp8_kvcache=True,
+            indices=indices, attn_sink=attn_sink, extra_k_cache=extra_k_cache,
+            extra_indices_in_kvcache=extra_indices, topk_length=topk_length,
+            extra_topk_length=extra_topk_length)
+        return out
+    outs = []
+    for pos in range(0, bsz, chunk_max):
+        end = min(pos + chunk_max, bsz)
+        q_c = padded_q[pos:end]
+        idx_c = indices[pos:end]
+        tlen_c = topk_length[pos:end]
+        ex_idx_c = extra_indices[pos:end]
+        ex_len_c = extra_topk_length[pos:end]
+        sched_meta = build_bi_flash_mla_sched_meta(
+            flash_mla, q_c, k_cache, idx_c, tlen_c,
+            extra_k_cache=extra_k_cache, extra_indices=ex_idx_c,
+            extra_topk_length=ex_len_c)
+        o_c, _ = flash_mla.flash_mla_with_kvcache(
+            q_c, k_cache=k_cache, block_table=None, cache_seqlens=None,
+            head_dim_v=head_dim_v, tile_scheduler_metadata=sched_meta,
+            softmax_scale=softmax_scale, causal=False, is_fp8_kvcache=True,
+            indices=idx_c, attn_sink=attn_sink, extra_k_cache=extra_k_cache,
+            extra_indices_in_kvcache=ex_idx_c, topk_length=tlen_c,
+            extra_topk_length=ex_len_c)
+        outs.append(o_c)
+    return torch.cat(outs, dim=0)
 
 
 class V41AttentionRunner:
@@ -1414,30 +1574,30 @@ class V41AttentionRunner:
 
         padded_q, padded_sink, orig_heads = _pad_query_heads(q_dec, attn_sink)
         if self.deterministic:
-            sched_meta = build_bi_flash_mla_sched_meta(
-                self.flash_mla, padded_q, k_cache, indices_in_kvcache, topk_length,
-                extra_k_cache=extra_k_cache, extra_indices=decode_window.indices,
-                extra_topk_length=decode_window.topk_length)
+            output = run_bi_flash_mla_with_kvcache(
+                self.flash_mla, padded_q, k_cache, self.head_dim, self.scale,
+                indices_in_kvcache, padded_sink, extra_k_cache,
+                decode_window.indices, topk_length, decode_window.topk_length)
         else:
-            sched_meta = self._get_flash_mla_sched_meta(meta, padded_q.size(2), bsz, page_block_size, extra_k_cache.size(1))
-
-        output, _ = self.flash_mla.flash_mla_with_kvcache(
-            padded_q,
-            k_cache=k_cache,
-            block_table=None,
-            cache_seqlens=None,
-            head_dim_v=self.head_dim,
-            tile_scheduler_metadata=sched_meta,
-            softmax_scale=self.scale,
-            causal=False,
-            is_fp8_kvcache=True,
-            indices=indices_in_kvcache,
-            attn_sink=padded_sink,
-            extra_k_cache=extra_k_cache,
-            extra_indices_in_kvcache=decode_window.indices,
-            topk_length=topk_length,
-            extra_topk_length=decode_window.topk_length,
-        )
+            sched_meta = self._get_flash_mla_sched_meta(
+                meta, padded_q.size(2), bsz, page_block_size, extra_k_cache.size(1))
+            output, _ = self.flash_mla.flash_mla_with_kvcache(
+                padded_q,
+                k_cache=k_cache,
+                block_table=None,
+                cache_seqlens=None,
+                head_dim_v=self.head_dim,
+                tile_scheduler_metadata=sched_meta,
+                softmax_scale=self.scale,
+                causal=False,
+                is_fp8_kvcache=True,
+                indices=indices_in_kvcache,
+                attn_sink=padded_sink,
+                extra_k_cache=extra_k_cache,
+                extra_indices_in_kvcache=decode_window.indices,
+                topk_length=topk_length,
+                extra_topk_length=decode_window.topk_length,
+            )
         return output[:, :, :orig_heads].transpose(0, 1).contiguous()
 
     def _forward_decode_verify(
@@ -1622,31 +1782,30 @@ class V41AttentionRunner:
         q_4d = q_3d.unsqueeze(1)
         padded_q, padded_sink, orig_heads = _pad_query_heads(q_4d, attn_sink)
         if self.deterministic:
-            sched_meta = build_bi_flash_mla_sched_meta(
-                self.flash_mla, padded_q, k_cache, indices_in_kvcache, topk_length,
-                extra_k_cache=extra_k_cache, extra_indices=verify.window_indices,
-                extra_topk_length=verify.window_topk_length_flashmla)
+            output = run_bi_flash_mla_with_kvcache(
+                self.flash_mla, padded_q, k_cache, self.head_dim, self.scale,
+                indices_in_kvcache, padded_sink, extra_k_cache,
+                verify.window_indices, topk_length, verify.window_topk_length_flashmla)
         else:
             sched_meta = self._get_flash_mla_sched_meta(
                 meta, padded_q.size(2), total_tokens, page_block_size, extra_k_cache.size(1))
-
-        output, _ = self.flash_mla.flash_mla_with_kvcache(
-            padded_q,
-            k_cache=k_cache,
-            block_table=None,
-            cache_seqlens=None,
-            head_dim_v=self.head_dim,
-            tile_scheduler_metadata=sched_meta,
-            softmax_scale=self.scale,
-            causal=False,
-            is_fp8_kvcache=True,
-            indices=indices_in_kvcache,
-            attn_sink=padded_sink,
-            extra_k_cache=extra_k_cache,
-            extra_indices_in_kvcache=verify.window_indices,
-            topk_length=topk_length,
-            extra_topk_length=verify.window_topk_length_flashmla,
-        )
+            output, _ = self.flash_mla.flash_mla_with_kvcache(
+                padded_q,
+                k_cache=k_cache,
+                block_table=None,
+                cache_seqlens=None,
+                head_dim_v=self.head_dim,
+                tile_scheduler_metadata=sched_meta,
+                softmax_scale=self.scale,
+                causal=False,
+                is_fp8_kvcache=True,
+                indices=indices_in_kvcache,
+                attn_sink=padded_sink,
+                extra_k_cache=extra_k_cache,
+                extra_indices_in_kvcache=verify.window_indices,
+                topk_length=topk_length,
+                extra_topk_length=verify.window_topk_length_flashmla,
+            )
         return output[:, 0, :orig_heads].unsqueeze(0).contiguous()
 
     @staticmethod
@@ -2128,7 +2287,8 @@ def warmup_v41_attn_kernels(
                                          window_size, 1, compress_topk=ctopk, compress_width=index_topk)
             build_prefill_sparse_indices(start_0, kv_len_4, tok_seq, tok_pos, cu_k_pre, unkv_l,
                                          window_size, 0, compress_topk=None, compress_width=0)
-            build_v41_decode_window_sparse_indices(kv_len_dec, start_0, torch.zeros((1, ), dtype=torch.bool, device=dev),
+            build_v41_decode_window_sparse_indices(
+                kv_len_dec, start_0, torch.zeros((1, ), dtype=torch.bool, device=dev),
                                                window_size, ring_capacity=ring_cap)
             build_decode_compressed_sparse_indices(ctopk[:1].unsqueeze(1), bo_1, block_size, 1)
             build_decode_compressed_sparse_indices(ctopk[:1].unsqueeze(1), bo_1, block_size, 2)

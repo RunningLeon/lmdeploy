@@ -548,7 +548,8 @@ class V41Compressor(nn.Module):
         self.head_dim = args.head_dim
         r2_sources = tuple(lid for lid in args.kv_source_layer_ids if args.compress_ratios[lid] == 2)
         self._r2_layer_idx: int = r2_sources.index(layer_id) if layer_id in r2_sources else -1
-        self.enable_deterministic = (get_build_model_context().enable_deterministic or get_build_model_context().enable_batch_invariant)
+        _ctx = get_build_model_context()
+        self.enable_deterministic = (_ctx.enable_deterministic or _ctx.enable_batch_invariant)
         self._hc_impl = hc_impl or get_backend().build_op(
             HCPrePostBuildSpec(args.hc_mult, args.hc_sinkhorn_iters, args.hc_eps),
             enable_deterministic=self.enable_deterministic)
@@ -579,7 +580,8 @@ class V41Compressor(nn.Module):
     def _ensure_router_gemm(self, device: torch.device | str | None) -> bool:
         """Lazily initialize the optional low-latency GEMV kernel for
         compressor scoring."""
-        if self.compress_ratio != 2 or self.enable_deterministic:
+        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
+        if self.compress_ratio != 2 or (self.enable_deterministic and not is_batch_invariant_policy_enabled()):
             return False
         if self.router_gemm is None:
             if not torch.cuda.is_available() or device is None or torch.device(device).type != 'cuda':
@@ -591,10 +593,12 @@ class V41Compressor(nn.Module):
     def update_weights(self) -> None:
         """Cache BF16x2 splits of ratio-2 FP32 weights for Hopper/Blackwell
         BF16->FP32 GEMM."""
+        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
+        allow_bi_rg = is_batch_invariant_policy_enabled()
         if (
             self.compress_ratio != 2
-            or self.enable_deterministic
-            or not self._hc_impl.supports_shifted_mhc_prefill_fusion()
+            or (self.enable_deterministic and not allow_bi_rg)
+            or (not self._hc_impl.supports_shifted_mhc_prefill_fusion() and not allow_bi_rg)
             or self.wkv.weight.device.type != 'cuda'
             or not self._ensure_router_gemm(self.wkv.weight.device)
         ):
@@ -622,8 +626,9 @@ class V41Compressor(nn.Module):
         if self.compress_ratio == 1:
             return self.norm(self.wkv(x)).view(-1, self.head_dim)
 
+        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
         if (
-            not self.enable_deterministic
+            (not self.enable_deterministic or is_batch_invariant_policy_enabled())
             and self._wkv_hi is not None
             and self._wgate_hi is not None
             and x.is_cuda
@@ -741,7 +746,9 @@ class V41Indexer(nn.Module):
             uses_candidates=self.uses_candidates,
             candidate_topk_blocks=args.candidate_topk_blocks,
             candidate_block_size=args.candidate_block_size,
-            deterministic=(get_build_model_context().enable_deterministic or get_build_model_context().enable_batch_invariant),
+            deterministic=(
+                get_build_model_context().enable_deterministic
+                or get_build_model_context().enable_batch_invariant),
         ))
         self.apply_rotary = ApplyRotaryEmb(enable_fp32_compute=True)
 
@@ -841,7 +848,8 @@ class V41GroupedWoA(DeepseekV4BMM):
         device: torch.device | str | None,
     ):
         super().__init__(batch, in_features, out_features, dtype=dtype, device=device)
-        self.enable_deterministic: bool = (get_build_model_context().enable_deterministic or get_build_model_context().enable_batch_invariant)
+        _ctx = get_build_model_context()
+        self.enable_deterministic: bool = (_ctx.enable_deterministic or _ctx.enable_batch_invariant)
         self._mxfp8_impl = get_backend().build_op(
             V41GroupedWoABuildSpec(self.batch, in_features, out_features, dtype),
             enable_deterministic=self.enable_deterministic)
@@ -1383,7 +1391,8 @@ class V41Attention(nn.Module):
         quant_config = getattr(config, 'quantization_config', None)
         world_size, self.attn_rank = get_tp_world_rank('attn')
         self.attn_tp = world_size
-        self.enable_deterministic = (get_build_model_context().enable_deterministic or get_build_model_context().enable_batch_invariant)
+        _ctx = get_build_model_context()
+        self.enable_deterministic = (_ctx.enable_deterministic or _ctx.enable_batch_invariant)
         self.wqa_sp_min_tokens = int(os.environ.get('LMDEPLOY_V41_WQA_SP_MIN_TOKENS', '2048'))
         if args.o_groups % world_size != 0:
             raise ValueError(f'o_groups={args.o_groups} must be divisible by attn_tp={world_size}.')
@@ -1707,7 +1716,8 @@ class V41Gate(nn.Module):
         self.score_func = args.score_func
         self.norm_topk_prob = args.norm_topk_prob
         self.route_scale = args.route_scale
-        self._enable_deterministic = (get_build_model_context().enable_deterministic or get_build_model_context().enable_batch_invariant)
+        _ctx = get_build_model_context()
+        self._enable_deterministic = (_ctx.enable_deterministic or _ctx.enable_batch_invariant)
         self._hc_impl = hc_impl or get_backend().build_op(
             HCPrePostBuildSpec(args.hc_mult, args.hc_sinkhorn_iters, args.hc_eps),
             enable_deterministic=self.enable_deterministic)
@@ -1734,7 +1744,8 @@ class V41Gate(nn.Module):
 
     def _ensure_router_gemm(self, device: torch.device | str | None) -> bool:
         """Lazily attach a fast GEMV kernel for MoE router logits."""
-        if self.enable_deterministic:
+        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
+        if self.enable_deterministic and not is_batch_invariant_policy_enabled():
             return False
         if self.router_gemm is None:
             if not torch.cuda.is_available() or device is None or torch.device(device).type != 'cuda':
@@ -1748,9 +1759,11 @@ class V41Gate(nn.Module):
         ``RouterGemm`` directly)."""
         if not self.enable_deterministic and self.weight.device.type == 'cuda':
             self.router_impl.warmup(self.weight.device)
+        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
+        allow_bi_rg = is_batch_invariant_policy_enabled()
         if (
-            self.enable_deterministic
-            or not self._hc_impl.supports_shifted_mhc_prefill_fusion()
+            (self.enable_deterministic and not allow_bi_rg)
+            or (not self._hc_impl.supports_shifted_mhc_prefill_fusion() and not allow_bi_rg)
             or self.weight.device.type != 'cuda'
             or not self._ensure_router_gemm(self.weight.device)
             or self.weight.dtype == torch.bfloat16
@@ -1797,8 +1810,9 @@ class V41Gate(nn.Module):
                 out_routed_experts=out_routed_experts, layer_id=layer_id, ids_dtype=ids_dtype)
             if fused_out is not None:
                 return fused_out
+        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
         if (
-            not self.enable_deterministic
+            (not self.enable_deterministic or is_batch_invariant_policy_enabled())
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and x.dim() == 2
@@ -1847,7 +1861,8 @@ class V41SharedExpert(nn.Module):
         quant_config = getattr(config, 'quantization_config', None)
         self.is_tp = is_tp
         self.swiglu_limit = swiglu_limit
-        self._enable_deterministic = (get_build_model_context().enable_deterministic or get_build_model_context().enable_batch_invariant)
+        _ctx = get_build_model_context()
+        self._enable_deterministic = (_ctx.enable_deterministic or _ctx.enable_batch_invariant)
         self.w13 = build_merged_colwise_linear(
             dim,
             [inter_dim, inter_dim],
@@ -2030,7 +2045,8 @@ class V41Block(nn.Module):
         self.hc_mult = args.hc_mult
         self.hc_eps = args.hc_eps
         self.hc_sinkhorn_iters = args.hc_sinkhorn_iters
-        self.enable_deterministic = (get_build_model_context().enable_deterministic or get_build_model_context().enable_batch_invariant)
+        _ctx = get_build_model_context()
+        self.enable_deterministic = (_ctx.enable_deterministic or _ctx.enable_batch_invariant)
         hc_prepost = HcPrePost(args.hc_mult, args.hc_sinkhorn_iters, args.hc_eps)
         self.attn = V41Attention(config, layer_id, args, dtype=dtype, device=device, hc_impl=hc_prepost.impl)
         self.ffn = V41MoE(config, layer_id, args, dtype=dtype, device=device, hc_impl=hc_prepost.impl)
@@ -2098,8 +2114,12 @@ class V41Block(nn.Module):
         """Refresh split high/low hyper-connection projection tensors on
         CUDA."""
         self._hc_hilo_needs_refresh = not self.hc_attn_fn.is_cuda
+        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
         impl = self.hc_prepost.impl
-        if self.enable_deterministic or not self.hc_attn_fn.is_cuda or not impl.supports_shifted_mhc_prefill_fusion():
+        allow_bi_hilo = is_batch_invariant_policy_enabled() and hasattr(impl, 'bi_hc_mixes_bf16x2')
+        if (not self.hc_attn_fn.is_cuda
+                or (self.enable_deterministic and not allow_bi_hilo)
+                or (not impl.supports_shifted_mhc_prefill_fusion() and not allow_bi_hilo)):
             self._hc_attn_fn_hilo = self._hc_ffn_fn_hilo = None
         else:
             with torch.inference_mode(False), torch.no_grad():
@@ -2110,8 +2130,13 @@ class V41Block(nn.Module):
         self._bind_hc_views()
 
     def use_prefill_fusion(self, x, meta):
-        """Use BF16x2 boundary fusion above the small-M cutoff, including
-        verify."""
+        """Use BF16x2 boundary fusion above the small-M cutoff (or for all M >=
+        1 under BI)."""
+        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
+        if is_batch_invariant_policy_enabled():
+            return (x.is_cuda and x.dtype == torch.bfloat16 and self.hc_mult == 4
+                    and x.size(-1) == 5120 and x.size(1) > 0
+                    and self._hc_attn_fn_hilo is not None and self._hc_ffn_fn_hilo is not None)
         return (not self.enable_deterministic and x.is_cuda
                 and x.dtype == torch.bfloat16 and self.hc_mult == 4 and x.size(-1) == 5120
                 and self._hc_attn_fn_hi is not None and self._hc_ffn_fn_hi is not None
@@ -2160,6 +2185,16 @@ class V41Block(nn.Module):
                 hc_fn_hilo=hilo,
                 inv_rms=inv_rms,
             )
+        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
+        if (is_batch_invariant_policy_enabled() and x.is_cuda and x.dtype == torch.bfloat16
+                and hasattr(self.hc_prepost.impl, 'bi_hc_mixes_bf16x2')):
+            hilo = None
+            if fn_hi is self._hc_attn_fn_hi and fn_lo is self._hc_attn_fn_lo:
+                hilo = self._hc_attn_fn_hilo
+            elif fn_hi is self._hc_ffn_fn_hi and fn_lo is self._hc_ffn_fn_lo:
+                hilo = self._hc_ffn_fn_hilo
+            if hilo is not None and hilo.device == x.device:
+                return self.hc_prepost.impl.bi_hc_mixes_bf16x2(x, hilo, scale, base, self.norm_eps, inv_rms=inv_rms)
         return self.hc_prepost.hc_mixes(x, fn, scale, base, self.norm_eps)
 
     def forward(
@@ -5413,8 +5448,9 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                     if pending_post is not None:
                         sub_out, prev_res, prev_pre, prev_post, prev_comb = pending_post
                         if (
-                            self._hc_impl.supports_shifted_mhc_prefill_fusion()
-                            and not self.enable_deterministic
+                            (self._hc_impl.supports_shifted_mhc_prefill_fusion()
+                             or getattr(self._hc_impl, 'batch_invariant', False))
+                            and (not self.enable_deterministic or getattr(self._hc_impl, 'batch_invariant', False))
                             and h.is_cuda
                             and pre_attn_in is None
                         ):

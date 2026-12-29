@@ -60,9 +60,6 @@ _SHARED_RUNNERS: dict[tuple[Any, ...], weakref.ref] = {}
 def _adaptive_decode_block_m_enabled() -> bool:
     """Return whether adaptive decode block_m selection is enabled for FP4
     MegaMoE."""
-    from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
-    if is_batch_invariant_policy_enabled():
-        return False
     raw = os.environ.get('LMDEPLOY_V41_MEGA_MOE_ADAPTIVE_DECODE_BLOCK_M', '1').strip().lower()
     return raw not in ('0', 'false', 'off', 'no')
 
@@ -541,9 +538,6 @@ class Sm90V41FP4MegaMoE:
             )
         result = hidden.new_empty((max(1, rows), self.hidden_size))
         self._stage_inputs(hidden, topk_weights, topk_ids, valid_count=valid_count, is_dummy=is_dummy)
-        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
-        if is_batch_invariant_policy_enabled():
-            token_hint = self.workspace.num_max_tokens_per_rank
         self.provider.fp8_fp4_mega_moe(
             result,
             l1_weights,
@@ -1045,10 +1039,6 @@ def build_v41_sm90_mega_moe_impl(
             prefill_capacity = None if parsed_pcap <= 0 else parsed_pcap
         except ValueError:
             pass
-    from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
-    if is_batch_invariant_policy_enabled():
-        decode_capacity = max(decode_capacity, prefill_capacity or 0)
-        prefill_capacity = None
     runner = get_or_create_v41_mega_moe_runner(
         capacity=decode_capacity,
         group=ep_group,

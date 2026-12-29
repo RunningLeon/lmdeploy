@@ -1795,7 +1795,8 @@ def hc_post_expand_rms_norm(
 
     inv_h = out.new_empty((tokens, 1), dtype=torch.float32) if return_inv_rms else normed
     # The wide tile uses 256 threads x 8 BF16 values. Mask the last half tile.
-    wide = dim == SHIFTED_MHC_5120_DIM and 32 < tokens < 512
+    from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
+    wide = (not is_batch_invariant_policy_enabled()) and dim == SHIFTED_MHC_5120_DIM and 32 < tokens < 512
     block_d = 2048 if wide else min(1024, triton.next_power_of_2(max(dim, 16)))
     _hc_post_expand_rms_norm_kernel[(tokens, )](
         x_2d,

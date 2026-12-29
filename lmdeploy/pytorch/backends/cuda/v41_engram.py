@@ -22,7 +22,9 @@ class CudaV41EngramOpsImpl(DefaultV41EngramOpsImpl):
                  token_map, multipliers, primes, offsets, pad_id, deterministic=False):
         """Compute multi-head N-gram Engram hash IDs using CUDA kernels when
         eligible."""
-        if (ids_1d.is_cuda and not deterministic and 0 < seq_length.numel() <= 1024
+        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
+        if (ids_1d.is_cuda and (not deterministic or is_batch_invariant_policy_enabled())
+                and 0 < seq_length.numel() <= 1024
                 and 0 < history_state_cache.size(1) <= 4):
             return kernels.hash_ids(ids_1d, seq_length, history_lengths, state_ids, history_state_cache, image_mask,
                                     token_map, multipliers, primes, offsets, pad_id)
@@ -51,6 +53,7 @@ class CudaV41EngramOpsImpl(DefaultV41EngramOpsImpl):
         WKV."""
         from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
         # Triton post_wkv uses fixed per-token reduction (bitwise BI), unlike the PyTorch fallback.
-        if x.is_cuda and x.numel() and x.size(-1) <= 8192 and x.dtype == torch.bfloat16 and (not deterministic or is_batch_invariant_policy_enabled()):
+        if (x.is_cuda and x.numel() and x.size(-1) <= 8192 and x.dtype == torch.bfloat16
+                and (not deterministic or is_batch_invariant_policy_enabled())):
             return kernels.post_wkv(x, kv, q_weight, k_weight, image_mask, norm_eps, clamp_value)
         return super().post_wkv(x, kv, q_weight, k_weight, image_mask, norm_eps, clamp_value, chunk_size)

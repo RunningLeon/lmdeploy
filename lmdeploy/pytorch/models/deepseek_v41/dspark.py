@@ -512,7 +512,8 @@ class DeepseekV41DSparkBlock(nn.Module):
         self.hc_mult = args.hc_mult
         self.hc_eps = args.hc_eps
         self.hc_sinkhorn_iters = args.hc_sinkhorn_iters
-        self.enable_deterministic = (get_build_model_context().enable_deterministic or get_build_model_context().enable_batch_invariant)
+        _ctx = get_build_model_context()
+        self.enable_deterministic = (_ctx.enable_deterministic or _ctx.enable_batch_invariant)
 
         self.attn = DeepseekV41DSparkAttention(config, stage_id, args, ring_capacity, dtype=dtype, device=device)
         self.ffn = V41MoE(config, stage_id, args, dtype=dtype, device=device)
@@ -536,8 +537,10 @@ class DeepseekV41DSparkBlock(nn.Module):
 
     def update_weights(self) -> None:
         """Refresh shifted-mHC split weight views after draft weights load."""
+        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
         hc_impl = self.hc_prepost.impl
-        if self.enable_deterministic or self.hc_attn_fn.device.type != 'cuda':
+        if ((self.enable_deterministic and not is_batch_invariant_policy_enabled())
+                or self.hc_attn_fn.device.type != 'cuda'):
             self._hc_attn_fn_hi = self._hc_attn_fn_lo = None
             self._hc_ffn_fn_hi = self._hc_ffn_fn_lo = None
             return
@@ -585,6 +588,16 @@ class DeepseekV41DSparkBlock(nn.Module):
             )
             if fused is not None:
                 return fused
+        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
+        if (is_batch_invariant_policy_enabled() and fn_hi is not None and fn_lo is not None
+                and x.is_cuda and x.dtype == torch.bfloat16 and fn_hi.device == x.device
+                and hasattr(hc_impl, 'bi_hc_mixes_bf16x2')):
+            hilo_attr = '_hc_attn_fn_hilo' if fn is self.hc_attn_fn else '_hc_mlp_fn_hilo'
+            hilo = getattr(self, hilo_attr, None)
+            if hilo is None or hilo.device != fn_hi.device or hilo.shape[0] != fn_hi.shape[0] + fn_lo.shape[0]:
+                hilo = torch.cat([fn_hi, fn_lo], dim=0)
+                setattr(self, hilo_attr, hilo)
+            return hc_impl.bi_hc_mixes_bf16x2(x, hilo, scale, base, self.norm_eps)
         return self.hc_prepost.hc_mixes(x, fn, scale, base, self.norm_eps)
 
 
@@ -660,7 +673,9 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         self.device = torch.device(device) if isinstance(device, str) else device
         self.quantization_config = getattr(config, 'quantization_config', None)
         build_ctx = get_build_model_context()
-        self.enable_deterministic = bool((getattr(build_ctx, 'enable_deterministic', False) or getattr(build_ctx, 'enable_batch_invariant', False)))
+        self.enable_deterministic = bool(
+            getattr(build_ctx, 'enable_deterministic', False)
+            or getattr(build_ctx, 'enable_batch_invariant', False))
 
         ctx_layers = tuple(getattr(build_ctx.spec_model_ctx, 'target_aux_hidden_state_layers', ()) or ())
         cfg_layers = tuple(getattr(config, 'target_layer_ids', None) or getattr(config, 'dspark_target_layer_ids', ()))
@@ -1281,7 +1296,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
             ops = default_dspark_ops()
         if device.type != 'cuda' or not ops.supports_triton_kernels or not self._are_weights_materialized():
             return
-        if not eager_mode and not self.enable_deterministic:
+        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
+        if not eager_mode and (not self.enable_deterministic or is_batch_invariant_policy_enabled()):
             states = self._context_window_states(cache_engine)
             bufs = self._ensure_ctx_mat_bufs(device, self.dtype)
             # Use the actual cache addresses in the replay key, but mask every
@@ -1388,10 +1404,11 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         ops = getattr(self, '_dspark_ops', None)
         if ops is None:
             ops = default_dspark_ops()
+        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
         use_graph = (
             target_hidden.is_cuda
             and not eager_mode
-            and not self.enable_deterministic
+            and (not self.enable_deterministic or is_batch_invariant_policy_enabled())
             and ops.supports_triton_kernels
             and 0 < total_tokens <= _CTX_MAT_MAX_TOKENS
             and 0 < bsz <= 512
