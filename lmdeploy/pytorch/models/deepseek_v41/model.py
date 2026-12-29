@@ -548,7 +548,7 @@ class V41Compressor(nn.Module):
         self.head_dim = args.head_dim
         r2_sources = tuple(lid for lid in args.kv_source_layer_ids if args.compress_ratios[lid] == 2)
         self._r2_layer_idx: int = r2_sources.index(layer_id) if layer_id in r2_sources else -1
-        self.enable_deterministic = get_build_model_context().enable_deterministic
+        self.enable_deterministic = (get_build_model_context().enable_deterministic or get_build_model_context().enable_batch_invariant)
         self._hc_impl = hc_impl or get_backend().build_op(
             HCPrePostBuildSpec(args.hc_mult, args.hc_sinkhorn_iters, args.hc_eps),
             enable_deterministic=self.enable_deterministic)
@@ -741,7 +741,7 @@ class V41Indexer(nn.Module):
             uses_candidates=self.uses_candidates,
             candidate_topk_blocks=args.candidate_topk_blocks,
             candidate_block_size=args.candidate_block_size,
-            deterministic=get_build_model_context().enable_deterministic,
+            deterministic=(get_build_model_context().enable_deterministic or get_build_model_context().enable_batch_invariant),
         ))
         self.apply_rotary = ApplyRotaryEmb(enable_fp32_compute=True)
 
@@ -841,7 +841,7 @@ class V41GroupedWoA(DeepseekV4BMM):
         device: torch.device | str | None,
     ):
         super().__init__(batch, in_features, out_features, dtype=dtype, device=device)
-        self.enable_deterministic: bool = get_build_model_context().enable_deterministic
+        self.enable_deterministic: bool = (get_build_model_context().enable_deterministic or get_build_model_context().enable_batch_invariant)
         self._mxfp8_impl = get_backend().build_op(
             V41GroupedWoABuildSpec(self.batch, in_features, out_features, dtype),
             enable_deterministic=self.enable_deterministic)
@@ -1383,7 +1383,7 @@ class V41Attention(nn.Module):
         quant_config = getattr(config, 'quantization_config', None)
         world_size, self.attn_rank = get_tp_world_rank('attn')
         self.attn_tp = world_size
-        self.enable_deterministic = get_build_model_context().enable_deterministic
+        self.enable_deterministic = (get_build_model_context().enable_deterministic or get_build_model_context().enable_batch_invariant)
         self.wqa_sp_min_tokens = int(os.environ.get('LMDEPLOY_V41_WQA_SP_MIN_TOKENS', '2048'))
         if args.o_groups % world_size != 0:
             raise ValueError(f'o_groups={args.o_groups} must be divisible by attn_tp={world_size}.')
@@ -1707,7 +1707,7 @@ class V41Gate(nn.Module):
         self.score_func = args.score_func
         self.norm_topk_prob = args.norm_topk_prob
         self.route_scale = args.route_scale
-        self._enable_deterministic = get_build_model_context().enable_deterministic
+        self._enable_deterministic = (get_build_model_context().enable_deterministic or get_build_model_context().enable_batch_invariant)
         self._hc_impl = hc_impl or get_backend().build_op(
             HCPrePostBuildSpec(args.hc_mult, args.hc_sinkhorn_iters, args.hc_eps),
             enable_deterministic=self.enable_deterministic)
@@ -1814,6 +1814,9 @@ class V41Gate(nn.Module):
                     logits = logits + self.router_gemm(x, self._weight_lo)
             else:
                 logits = F.linear(x.float(), self.weight.float())
+        elif x.is_cuda:
+            from lmdeploy.pytorch.kernels.cuda.fixed_fp32_linear import fixed_fp32_linear
+            logits = fixed_fp32_linear(x.float(), self.weight.float())
         else:
             logits = F.linear(x.float(), self.weight.float())
 
@@ -1844,7 +1847,7 @@ class V41SharedExpert(nn.Module):
         quant_config = getattr(config, 'quantization_config', None)
         self.is_tp = is_tp
         self.swiglu_limit = swiglu_limit
-        self._enable_deterministic = get_build_model_context().enable_deterministic
+        self._enable_deterministic = (get_build_model_context().enable_deterministic or get_build_model_context().enable_batch_invariant)
         self.w13 = build_merged_colwise_linear(
             dim,
             [inter_dim, inter_dim],
@@ -2027,7 +2030,7 @@ class V41Block(nn.Module):
         self.hc_mult = args.hc_mult
         self.hc_eps = args.hc_eps
         self.hc_sinkhorn_iters = args.hc_sinkhorn_iters
-        self.enable_deterministic = get_build_model_context().enable_deterministic
+        self.enable_deterministic = (get_build_model_context().enable_deterministic or get_build_model_context().enable_batch_invariant)
         hc_prepost = HcPrePost(args.hc_mult, args.hc_sinkhorn_iters, args.hc_eps)
         self.attn = V41Attention(config, layer_id, args, dtype=dtype, device=device, hc_impl=hc_prepost.impl)
         self.ffn = V41MoE(config, layer_id, args, dtype=dtype, device=device, hc_impl=hc_prepost.impl)
@@ -2732,7 +2735,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         self.image_token_id = int(getattr(config, 'image_token_id', 129264))
         self.routed_experts_shape = (args.n_layers, args.n_activated_experts)
         self.enable_return_routed_experts = build_ctx.enable_return_routed_experts
-        self.enable_deterministic = build_ctx.enable_deterministic
+        self.enable_deterministic = (build_ctx.enable_deterministic or build_ctx.enable_batch_invariant)
         aux_layers = tuple(int(lid) for lid in build_ctx.spec_model_ctx.target_aux_hidden_state_layers)
         if any(lid < 0 or lid >= args.n_layers for lid in aux_layers):
             raise ValueError(

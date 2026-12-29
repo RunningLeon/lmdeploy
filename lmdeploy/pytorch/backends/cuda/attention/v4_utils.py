@@ -25,10 +25,11 @@ def build_prefill_token_meta(q_seqlens: torch.Tensor,
     query extent, known on the host (e.g. input_ids.numel()). Do not derive it
     from a device scalar: torch.arange would implicitly synchronize with CUDA.
     """
-    if not isinstance(total_tokens, int):
-        raise TypeError('total_tokens must be a host int, not a tensor')
-    if total_tokens < 0:
-        raise ValueError('total_tokens must be non-negative')
+    if total_tokens is not None:
+        if not isinstance(total_tokens, int):
+            raise TypeError('total_tokens must be a host int, not a tensor')
+        if total_tokens < 0:
+            raise ValueError('total_tokens must be non-negative')
     if cu_q_seqlens is None:
         cu_q_seqlens = torch.cat([
             q_seqlens.new_zeros(1, device=q_seqlens.device),

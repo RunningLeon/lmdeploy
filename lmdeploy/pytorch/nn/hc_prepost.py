@@ -130,7 +130,12 @@ class HcPrePost(nn.Module):
             x_flat = _cast_fp32(x_flat)
         else:
             x_flat = x_flat.float()
-        mixes = F.linear(x_flat, hc_fn)
+        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
+        if is_batch_invariant_policy_enabled() and x_flat.is_cuda and x_flat.dtype == torch.float32:
+            from lmdeploy.pytorch.kernels.cuda.fixed_fp32_linear import fixed_fp32_linear
+            mixes = fixed_fp32_linear(x_flat, hc_fn)
+        else:
+            mixes = F.linear(x_flat, hc_fn)
         scaled_mixes = self.impl.try_scale_mixes(mixes, x_flat, norm_eps)
         mixes = scaled_mixes if scaled_mixes is not None else rms_scale(mixes, x_flat, eps=norm_eps)
         return self.impl.split_sinkhorn(mixes, hc_scale, hc_base)

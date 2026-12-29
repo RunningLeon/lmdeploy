@@ -7,7 +7,7 @@ from typing import Any
 
 import torch
 
-from lmdeploy.pytorch.backends.cuda.attention.v41 import _pad_query_heads
+from lmdeploy.pytorch.backends.cuda.attention.v41 import _pad_query_heads, build_bi_flash_mla_sched_meta
 from lmdeploy.pytorch.backends.multinomial_sampling import MultinomialSamplingBuildSpec
 from lmdeploy.pytorch.backends.rejection_sampling import RejectionSamplingBuildSpec
 from lmdeploy.pytorch.kernels.cuda.step_metadata.fill_graph_common_inputs import (
@@ -154,7 +154,10 @@ class CudaDSparkOpsImpl(DefaultDSparkOpsImpl):
         padded_q, padded_sink, orig_heads = _pad_query_heads(q_4d, attn_sink.contiguous())
         k_cache = window_state_fp8.unsqueeze(2) if window_state_fp8.dim() == 3 else window_state_fp8
         flash_mla = self._get_flash_mla()
-        if sched_meta is None:
+        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
+        if is_batch_invariant_policy_enabled():
+            sched_meta = build_bi_flash_mla_sched_meta(flash_mla, padded_q, k_cache, indices, topk_len)
+        elif sched_meta is None:
             sched_meta, _ = flash_mla.get_mla_metadata()
         output, _ = flash_mla.flash_mla_with_kvcache(
             padded_q,

@@ -116,7 +116,6 @@ class ConfigBuilder:
             dcp=engine_config.dcp,
             num_cpu_blocks=engine_config.num_cpu_blocks,
             num_gpu_blocks=engine_config.num_gpu_blocks,
-            max_session_len=engine_config.session_len,
             cache_max_entry_count=engine_config.cache_max_entry_count,
             max_prefill_token_num=engine_config.max_prefill_token_num,
             cudagraph_capture_batch_sizes=engine_config.cudagraph_capture_batch_sizes,
@@ -129,7 +128,8 @@ class ConfigBuilder:
             hot_swa_pool_slots=engine_config.hot_swa_pool_slots,
             hot_swa_ttl_sec=engine_config.hot_swa_ttl_sec,
             swa_require_exact=(getattr(engine_config, 'enable_return_routed_experts', False)
-                               or getattr(engine_config, 'enable_deterministic', False)),
+                               or getattr(engine_config, 'enable_deterministic', False)
+                               or getattr(engine_config, 'enable_batch_invariant', False)),
             prefix_cache_decode_state_interval=engine_config.prefix_cache_decode_state_interval,
             prefix_cache_decode_save_first=engine_config.prefix_cache_decode_save_first,
             prefix_cache_decode_store_last_only=engine_config.prefix_cache_decode_store_last_only,

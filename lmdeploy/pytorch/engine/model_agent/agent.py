@@ -995,12 +995,26 @@ class BaseModelAgent:
             # the ordinary all/sampling-logits projection below.
             ret['logits'] = self._get_input_logits(ret['hidden_states'][0], inputs)
             return ret
-        except BaseException:
-            # No rejection decision exists when the target path fails. Undo
-            # every speculative row before leaving the agent reusable.
-            self._finish_v4_speculative_state_transaction(
-                inputs.seq_length)
-            raise
+
+        if not return_logits:
+            ret = self._postprocess_forward_output(ret, inputs)
+
+        if memdecode_agent is not None:
+            base_hidden_states = ret['hidden_states']
+            base_logits = self.get_logits(base_hidden_states)
+
+            return await memdecode_agent.fuse_with_base(
+                inputs=inputs,
+                base_output=ret,
+                base_logits=base_logits,
+                postprocess_output=self._postprocess_forward_output,
+            )
+
+        hidden_states, ret = self.spec_agent.update_main_model_outputs(ret, inputs)
+
+        logits = self.get_logits(hidden_states)
+        ret['logits'] = logits
+        return ret
 
     def _finish_v4_speculative_state_transaction(
             self, num_rejected_tokens: torch.Tensor | None):

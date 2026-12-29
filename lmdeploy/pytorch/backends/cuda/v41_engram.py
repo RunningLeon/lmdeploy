@@ -49,6 +49,8 @@ class CudaV41EngramOpsImpl(DefaultV41EngramOpsImpl):
     def post_wkv(self, x, kv, q_weight, k_weight, image_mask, norm_eps, clamp_value, chunk_size, deterministic=False):
         """Apply fused CUDA RMSNorm, gating, and residual merge after Engram
         WKV."""
-        if x.is_cuda and x.numel() and x.size(-1) <= 8192 and x.dtype == torch.bfloat16 and not deterministic:
+        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
+        # Triton post_wkv uses fixed per-token reduction (bitwise BI), unlike the PyTorch fallback.
+        if x.is_cuda and x.numel() and x.size(-1) <= 8192 and x.dtype == torch.bfloat16 and (not deterministic or is_batch_invariant_policy_enabled()):
             return kernels.post_wkv(x, kv, q_weight, k_weight, image_mask, norm_eps, clamp_value)
         return super().post_wkv(x, kv, q_weight, k_weight, image_mask, norm_eps, clamp_value, chunk_size)

@@ -1105,7 +1105,6 @@ class DSparkConfig:
     draft_vocab_size: int
     markov_rank: int
     markov_head_type: str
-    bundled_draft: bool
     enable_confidence_head: bool
     confidence_head_with_markov: bool
     bundled_draft: bool = False

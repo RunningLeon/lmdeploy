@@ -77,7 +77,7 @@ from lmdeploy.pytorch.kernels.cuda.v4_sparse_indices import (
     build_decode_verify_compressed_sparse_indices,
     build_decode_verify_prefix_compressed_sparse_indices,
     build_decode_verify_window_sparse_indices,
-    build_decode_window_sparse_indices,
+    build_v41_decode_window_sparse_indices,
     build_prefill_sparse_indices,
     build_prefill_swa_sparse_indices,
 )
@@ -609,7 +609,7 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
         device = kv_seqlens.device
 
         window_indices, window_topk_length, window_pos, disabled_indices, disabled_topk_length = (
-            build_decode_window_sparse_indices(
+            build_v41_decode_window_sparse_indices(
                 kv_seqlens, meta.start_pos, is_padded, window_size, ring_capacity=ring_cap))
         if bsz > 0:
             # Offset window indices once per step so decode indexes window_state_fp8
@@ -1070,6 +1070,61 @@ def _pad_extra_indices_for_flashmla(indices: torch.Tensor, block: int = 128) -> 
     return out
 
 
+
+_DEVICE_NUM_SMS: dict[int, int] = {}
+
+
+def build_bi_flash_mla_sched_meta(
+    flash_mla,
+    q_4d: torch.Tensor,
+    k_cache: torch.Tensor,
+    indices: torch.Tensor,
+    topk_length: torch.Tensor,
+    extra_k_cache: torch.Tensor | None = None,
+    extra_indices: torch.Tensor | None = None,
+    extra_topk_length: torch.Tensor | None = None,
+):
+    """Build a fixed 1-split-per-row FlashMLASchedMeta for batch-invariant decode."""
+    bsz, s_q, h_q, _ = q_4d.shape
+    device = q_4d.device
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    num_sms = _DEVICE_NUM_SMS.get(dev_idx)
+    if num_sms is None:
+        num_sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
+        _DEVICE_NUM_SMS[dev_idx] = num_sms
+
+    sched = flash_mla.flash_mla_interface.FlashMLASchedMeta()
+    sched.have_initialized = True
+    sched.config = flash_mla.flash_mla_interface.FlashMLASchedMeta.Config(
+        bsz,
+        s_q,
+        h_q,
+        k_cache.shape[1],
+        k_cache.shape[2],
+        False,
+        True,
+        indices.shape[-1],
+        extra_k_cache.shape[1] if extra_k_cache is not None else None,
+        extra_indices.shape[-1] if extra_indices is not None else None,
+    )
+    nb = torch.clamp((topk_length.to(torch.int32) + 63) // 64, min=1)
+    if extra_topk_length is not None:
+        nb = nb + torch.clamp((extra_topk_length.to(torch.int32) + 63) // 64, min=1)
+
+    meta = torch.zeros((num_sms, 8), dtype=torch.int32, device=device)
+    sm_idx = torch.arange(num_sms, dtype=torch.int32, device=device)
+    lo = (sm_idx * bsz) // num_sms
+    hi = ((sm_idx + 1) * bsz) // num_sms - 1
+    active = lo <= hi
+    meta[:, 0] = torch.where(active, lo, bsz)
+    meta[:, 1] = torch.where(active, hi, 0)
+    hi_safe = torch.where(active, hi, 0).to(torch.long)
+    meta[:, 3] = torch.where(active, nb.index_select(0, hi_safe), 0)
+    sched.tile_scheduler_metadata = meta
+    sched.num_splits = torch.arange(bsz + 1, dtype=torch.int32, device=device)
+    return sched
+
+
 class V41AttentionRunner:
     """DeepSeek-V4.1 sparse MLA attention runner (CuTe unpadded + FlashMLA).
 
@@ -1358,7 +1413,13 @@ class V41AttentionRunner:
             page_block_size = extra_k_cache.size(1)
 
         padded_q, padded_sink, orig_heads = _pad_query_heads(q_dec, attn_sink)
-        sched_meta = self._get_flash_mla_sched_meta(meta, padded_q.size(2), bsz, page_block_size, extra_k_cache.size(1))
+        if self.deterministic:
+            sched_meta = build_bi_flash_mla_sched_meta(
+                self.flash_mla, padded_q, k_cache, indices_in_kvcache, topk_length,
+                extra_k_cache=extra_k_cache, extra_indices=decode_window.indices,
+                extra_topk_length=decode_window.topk_length)
+        else:
+            sched_meta = self._get_flash_mla_sched_meta(meta, padded_q.size(2), bsz, page_block_size, extra_k_cache.size(1))
 
         output, _ = self.flash_mla.flash_mla_with_kvcache(
             padded_q,
@@ -1560,8 +1621,14 @@ class V41AttentionRunner:
 
         q_4d = q_3d.unsqueeze(1)
         padded_q, padded_sink, orig_heads = _pad_query_heads(q_4d, attn_sink)
-        sched_meta = self._get_flash_mla_sched_meta(
-            meta, padded_q.size(2), total_tokens, page_block_size, extra_k_cache.size(1))
+        if self.deterministic:
+            sched_meta = build_bi_flash_mla_sched_meta(
+                self.flash_mla, padded_q, k_cache, indices_in_kvcache, topk_length,
+                extra_k_cache=extra_k_cache, extra_indices=verify.window_indices,
+                extra_topk_length=verify.window_topk_length_flashmla)
+        else:
+            sched_meta = self._get_flash_mla_sched_meta(
+                meta, padded_q.size(2), total_tokens, page_block_size, extra_k_cache.size(1))
 
         output, _ = self.flash_mla.flash_mla_with_kvcache(
             padded_q,
@@ -2061,7 +2128,7 @@ def warmup_v41_attn_kernels(
                                          window_size, 1, compress_topk=ctopk, compress_width=index_topk)
             build_prefill_sparse_indices(start_0, kv_len_4, tok_seq, tok_pos, cu_k_pre, unkv_l,
                                          window_size, 0, compress_topk=None, compress_width=0)
-            build_decode_window_sparse_indices(kv_len_dec, start_0, torch.zeros((1, ), dtype=torch.bool, device=dev),
+            build_v41_decode_window_sparse_indices(kv_len_dec, start_0, torch.zeros((1, ), dtype=torch.bool, device=dev),
                                                window_size, ring_capacity=ring_cap)
             build_decode_compressed_sparse_indices(ctopk[:1].unsqueeze(1), bo_1, block_size, 1)
             build_decode_compressed_sparse_indices(ctopk[:1].unsqueeze(1), bo_1, block_size, 2)
@@ -2138,7 +2205,7 @@ def warmup_v41_attn_kernels(
                 w_mqa = torch.ones((4, 32), dtype=torch.float32, device=dev)
                 st_mqa = torch.zeros((4, ), dtype=torch.int32, device=dev)
                 en_mqa = torch.full((4, ), 16, dtype=torch.int32, device=dev)
-                deep_gemm.fp8_mqa_logits(q_mqa, (k_mqa, ks_mqa), w_mqa, st_mqa, en_mqa, False, 16)
+                deep_gemm.fp8_mqa_logits(q_mqa, (k_mqa, ks_mqa), w_mqa, st_mqa, en_mqa, False)
 
             if sm90_wgmma_mqa_supported(dev, 128, 32):
                 q_w = torch.zeros((2, 32, 128), dtype=torch.float8_e4m3fn, device=dev)

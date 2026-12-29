@@ -135,7 +135,7 @@ def warmup_v41_indexer_prefill(device: torch.device, num_heads: int = 32) -> Non
                 k = torch.zeros((width, 128), dtype=q.dtype, device=device)
                 scale = torch.ones(width, dtype=torch.float32, device=device)
                 end = start + width
-                _deep_gemm.fp8_mqa_logits(q, (k, scale), w, start, end, False, width)
+                _deep_gemm.fp8_mqa_logits(q, (k, scale), w, start, end, False)
     except (RuntimeError, AssertionError, TypeError) as exc:
         logging.getLogger(__name__).warning('DeepGEMM prefill MQA warmup skipped (%s)', exc)
 
@@ -515,6 +515,58 @@ def select_candidate_blocks(
         top = block_scores.topk(k, dim=-1)
         selected = torch.where(top.values > float('-inf'), top.indices.to(torch.int32), -1)
     return selected.reshape(*leading, k)
+
+
+
+@triton.jit
+def _slice_contig_mqa_scores_kernel(
+    scores_ptr,
+    row_starts_ptr,
+    row_lens_ptr,
+    out_ptr,
+    stride_s_r,
+    stride_o_r,
+    total_k,
+    max_k,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0)
+    tile = tl.program_id(1)
+    offs = tile * BLOCK_K + tl.arange(0, BLOCK_K)
+    in_out = offs < max_k
+    st = tl.load(row_starts_ptr + row).to(tl.int64)
+    rlen = tl.load(row_lens_ptr + row).to(tl.int64)
+    valid = (offs < rlen) & ((st + offs) < total_k)
+    vals = tl.load(scores_ptr + row * stride_s_r + st + offs, mask=valid, other=float('-inf'))
+    tl.store(out_ptr + row * stride_o_r + offs, vals, mask=in_out)
+
+
+def _slice_contig_mqa_scores(
+    scores: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_lens: torch.Tensor,
+    max_k_seqlen: int,
+) -> torch.Tensor:
+    """Shift per-row contiguous MQA scores from ``[st, st + len)`` to ``[0, len)``."""
+    n_rows, total_k = scores.shape
+    out = torch.empty((n_rows, max_k_seqlen), dtype=scores.dtype, device=scores.device)
+    if n_rows == 0 or max_k_seqlen == 0:
+        return out
+    block_k = 256
+    grid = (n_rows, triton.cdiv(max_k_seqlen, block_k))
+    _slice_contig_mqa_scores_kernel[grid](
+        scores,
+        row_starts,
+        row_lens,
+        out,
+        scores.stride(0),
+        out.stride(0),
+        total_k,
+        max_k_seqlen,
+        BLOCK_K=block_k,
+        num_warps=4,
+    )
+    return out
 
 
 def _select_topk_left_packed(
@@ -994,7 +1046,8 @@ class V41IndexerRunner:
                 self.candidate_topk_blocks,
                 (max_k_seqlen + self.candidate_block_size - 1) // self.candidate_block_size,
             )
-            row_bytes = max_k_seqlen * 4
+            multi_seq = meta.kv_seqlens.numel() > 1
+            row_bytes = max(k_fp8.size(0), max_k_seqlen, 1) * 4
 
             if tp_world > 1 and tp_group is not None:
                 padded_local = (total_tokens + tp_world - 1) // tp_world
@@ -1025,8 +1078,9 @@ class V41IndexerRunner:
                         st_work,
                         en_work,
                         False,
-                        max_k_seqlen,
                     )
+                    if multi_seq:
+                        scores = _slice_contig_mqa_scores(scores, st_work, sl_work, max_k_seqlen)
                     loc_cand = (select_candidate_blocks(
                         scores, sl_work, self.candidate_topk_blocks, self.candidate_block_size,
                         deterministic=self.deterministic) if emit_cand else None)
@@ -1061,8 +1115,9 @@ class V41IndexerRunner:
                         st_work[start:end],
                         en_work[start:end],
                         False,
-                        max_k_seqlen,
                     )
+                    if multi_seq:
+                        scores = _slice_contig_mqa_scores(scores, st_work[start:end], sl_c, max_k_seqlen)
                     if emit_cand:
                         assert loc_cand is not None
                         loc_cand[start:end] = select_candidate_blocks(

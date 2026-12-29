@@ -301,6 +301,10 @@ class DSparkConfidenceHead(nn.Module):
             if markov_embed is None:
                 raise ValueError('DSparkConfidenceHead(with_markov=True) requires markov_embed.')
             feat = torch.cat([feat, markov_embed.float()], dim=-1)
+        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
+        if is_batch_invariant_policy_enabled() and feat.is_cuda and feat.dtype == torch.float32:
+            from lmdeploy.pytorch.kernels.cuda.fixed_fp32_linear import fixed_fp32_linear
+            return fixed_fp32_linear(feat, self.proj.weight).squeeze(-1)
         return F.linear(feat, self.proj.weight).squeeze(-1)
 
 
@@ -508,7 +512,7 @@ class DeepseekV41DSparkBlock(nn.Module):
         self.hc_mult = args.hc_mult
         self.hc_eps = args.hc_eps
         self.hc_sinkhorn_iters = args.hc_sinkhorn_iters
-        self.enable_deterministic = get_build_model_context().enable_deterministic
+        self.enable_deterministic = (get_build_model_context().enable_deterministic or get_build_model_context().enable_batch_invariant)
 
         self.attn = DeepseekV41DSparkAttention(config, stage_id, args, ring_capacity, dtype=dtype, device=device)
         self.ffn = V41MoE(config, stage_id, args, dtype=dtype, device=device)
@@ -656,7 +660,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         self.device = torch.device(device) if isinstance(device, str) else device
         self.quantization_config = getattr(config, 'quantization_config', None)
         build_ctx = get_build_model_context()
-        self.enable_deterministic = bool(getattr(build_ctx, 'enable_deterministic', False))
+        self.enable_deterministic = bool((getattr(build_ctx, 'enable_deterministic', False) or getattr(build_ctx, 'enable_batch_invariant', False)))
 
         ctx_layers = tuple(getattr(build_ctx.spec_model_ctx, 'target_aux_hidden_state_layers', ()) or ())
         cfg_layers = tuple(getattr(config, 'target_layer_ids', None) or getattr(config, 'dspark_target_layer_ids', ()))

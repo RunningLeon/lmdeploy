@@ -112,7 +112,8 @@ class Block32BF16DequantLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
                  fp8_dtype: torch.dtype = torch.float8_e4m3fn,
                  enable_deterministic: bool = False):
         super().__init__(in_features, out_features, block_size, out_dtype, fp8_dtype)
-        self.enable_deterministic = bool(enable_deterministic)
+        from .batch_invariant import is_batch_invariant_policy_enabled
+        self.enable_deterministic = bool(enable_deterministic or is_batch_invariant_policy_enabled())
         self._bf16_weight: torch.Tensor | None = None
         self._packed_w: torch.Tensor | None = None
         self._packed_s: torch.Tensor | None = None
@@ -563,11 +564,17 @@ def _build_linear_blocked_f8(
     provider = blocked_fp8_gemm_backend
     from .batch_invariant import is_batch_invariant_policy_enabled
     if is_batch_invariant_policy_enabled():
-        if provider != 'auto' or not _supports_deep_gemm(spec.block_size, spec.output_dtype, spec.fp8_dtype):
-            raise RuntimeError('Batch-invariant blocked FP8 requires the validated auto provider with DeepGEMM; '
-                               'explicit provider overrides and fallback providers are not supported.')
-        # Hybrid SwapAB can change the K reduction when the graph batch size changes.
-        impl_cls = DeepGemmLinearBlockedF8Impl
+        if provider != 'auto':
+            raise RuntimeError('Batch-invariant blocked FP8 requires the validated auto provider; '
+                               'explicit provider overrides are not supported.')
+        if _supports_deep_gemm(spec.block_size, spec.output_dtype, spec.fp8_dtype):
+            # Hybrid SwapAB can change the K reduction when the graph batch size changes.
+            impl_cls = DeepGemmLinearBlockedF8Impl
+        elif _supports_block32_bf16_dequant(spec.block_size, spec.output_dtype, spec.fp8_dtype):
+            impl_cls = Block32BF16DequantLinearBlockedF8Impl
+        else:
+            raise RuntimeError('Batch-invariant blocked FP8 requires DeepGEMM (128x128) or '
+                               'block32 BF16 dequant on SM90; fallback providers are not supported.')
     elif provider == 'auto':
         if _supports_deep_gemm(spec.block_size, spec.output_dtype, spec.fp8_dtype):
             impl_cls = DeepGemmLinearBlockedF8Impl

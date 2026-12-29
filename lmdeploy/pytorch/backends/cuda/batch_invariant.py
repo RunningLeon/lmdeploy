@@ -178,8 +178,17 @@ def validate_batch_invariant_quantization(model_config, *, ep_size: int = 1, tp_
         ):
             raise ValueError('enable_batch_invariant BF16 EP requires GLM-5.3 or Qwen3.5 MoE BF16 and EP4/EP8.')
         return
-    supported = (
-        (getattr(model_config.hf_config, 'model_type', None) == 'glm5_next'
+    model_type = getattr(model_config.hf_config, 'model_type', None)
+    is_dsv41 = (
+        model_type in ('deepseek_v41', 'deepseek_v41_dspark')
+        and model_config.dtype == torch.bfloat16
+        and quant.quant_method == 'fp8'
+        and quant.activation_scheme == 'dynamic'
+        and tuple(quant.weight_block_size or ()) == (32, 32)
+        and quant.scale_fmt == 'ue8m0'
+    )
+    supported = is_dsv41 or (
+        (model_type == 'glm5_next'
          or _is_qwen35_fp8(model_config, tp_size, dp_size, ep_size))
         and model_config.dtype == torch.bfloat16
         and quant.quant_method == 'fp8'
@@ -189,6 +198,6 @@ def validate_batch_invariant_quantization(model_config, *, ep_size: int = 1, tp_
         and quant.scale_fmt is None
     )
     if not supported:
-        raise ValueError('enable_batch_invariant supports quantized model weights only for GLM-5.3 '
-                         'or Qwen3.5-35B-A3B FP8 (DP1/EP1; prequantized, or online MoE-only with TP4 and FP32 head); '
-                         'both require dynamic E4M3 FP8, 128x128 blocks, float scales and BF16 activations.')
+        raise ValueError('enable_batch_invariant supports quantized model weights only for GLM-5.3, '
+                         'Qwen3.5-35B-A3B FP8 (dynamic E4M3 FP8, 128x128 blocks, float scales, BF16 activations), '
+                         'or DeepSeek-V4.1/DSpark (dynamic FP8, 32x32 blocks, ue8m0 scales, BF16 activations).')
