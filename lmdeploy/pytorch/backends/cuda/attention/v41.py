@@ -1238,6 +1238,7 @@ def run_bi_flash_mla_with_kvcache(
     extra_indices: torch.Tensor,
     topk_length: torch.Tensor,
     extra_topk_length: torch.Tensor,
+    sched_cache: dict | None = None,
 ) -> torch.Tensor:
     """Run BI FlashMLA with fixed 2-split per row (single launch up to
     num_sms-1)."""
@@ -1250,10 +1251,19 @@ def run_bi_flash_mla_with_kvcache(
         _DEVICE_NUM_SMS[dev_idx] = num_sms
     chunk_max = max(num_sms - 1, 1)
     if bsz <= chunk_max:
-        sched_meta = build_bi_flash_mla_sched_meta(
-            flash_mla, padded_q, k_cache, indices, topk_length,
-            extra_k_cache=extra_k_cache, extra_indices=extra_indices,
-            extra_topk_length=extra_topk_length)
+        cache_key = None
+        sched_meta = None
+        if sched_cache is not None:
+            cache_key = ('bi', bsz, padded_q.size(2), k_cache.size(1), extra_k_cache.size(1),
+                         id(topk_length), id(extra_topk_length))
+            sched_meta = sched_cache.get(cache_key)
+        if sched_meta is None:
+            sched_meta = build_bi_flash_mla_sched_meta(
+                flash_mla, padded_q, k_cache, indices, topk_length,
+                extra_k_cache=extra_k_cache, extra_indices=extra_indices,
+                extra_topk_length=extra_topk_length)
+            if sched_cache is not None:
+                sched_cache[cache_key] = sched_meta
         out, _ = flash_mla.flash_mla_with_kvcache(
             padded_q, k_cache=k_cache, block_table=None, cache_seqlens=None,
             head_dim_v=head_dim_v, tile_scheduler_metadata=sched_meta,
@@ -1577,7 +1587,8 @@ class V41AttentionRunner:
             output = run_bi_flash_mla_with_kvcache(
                 self.flash_mla, padded_q, k_cache, self.head_dim, self.scale,
                 indices_in_kvcache, padded_sink, extra_k_cache,
-                decode_window.indices, topk_length, decode_window.topk_length)
+                decode_window.indices, topk_length, decode_window.topk_length,
+                sched_cache=meta.flash_mla_sched_cache)
         else:
             sched_meta = self._get_flash_mla_sched_meta(
                 meta, padded_q.size(2), bsz, page_block_size, extra_k_cache.size(1))
@@ -1785,7 +1796,8 @@ class V41AttentionRunner:
             output = run_bi_flash_mla_with_kvcache(
                 self.flash_mla, padded_q, k_cache, self.head_dim, self.scale,
                 indices_in_kvcache, padded_sink, extra_k_cache,
-                verify.window_indices, topk_length, verify.window_topk_length_flashmla)
+                verify.window_indices, topk_length, verify.window_topk_length_flashmla,
+                sched_cache=meta.flash_mla_sched_cache)
         else:
             sched_meta = self._get_flash_mla_sched_meta(
                 meta, padded_q.size(2), total_tokens, page_block_size, extra_k_cache.size(1))

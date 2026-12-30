@@ -14,6 +14,42 @@ except ImportError:
 
 
 @triton.jit
+def _bi_hc_gemm_splitk_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    T,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    stride_xm,
+    stride_wn,
+    stride_os,
+    stride_om,
+    SPLIT_K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    pid_s = tl.program_id(2)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    m_mask = offs_m < T
+    n_mask = offs_n < N
+    k_per_split: tl.constexpr = K // SPLIT_K
+    k_start = pid_s * k_per_split
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k_off in range(0, k_per_split, BLOCK_K):
+        offs_k = k_start + k_off + tl.arange(0, BLOCK_K)
+        a = tl.load(x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :], mask=m_mask[:, None], other=0.0)
+        b = tl.load(w_ptr + offs_n[None, :] * stride_wn + offs_k[:, None], mask=n_mask[None, :], other=0.0)
+        acc = tl.dot(a, b, acc, out_dtype=tl.float32)
+    out_ptrs = out_ptr + pid_s * stride_os + offs_m[:, None] * stride_om + offs_n[None, :]
+    tl.store(out_ptrs, acc, mask=m_mask[:, None] & n_mask[None, :])
+
+
+@triton.jit
 def _bi_hc_mixes_post_kernel(
     x_ptr,
     mm_ptr,
@@ -24,6 +60,7 @@ def _bi_hc_mixes_post_kernel(
     post_ptr,
     comb_ptr,
     stride_x,
+    stride_s,
     stride_mm,
     K: tl.constexpr,
     HC: tl.constexpr,
@@ -32,6 +69,7 @@ def _bi_hc_mixes_post_kernel(
     sink_eps,
     BLOCK_K: tl.constexpr,
     HAS_INV_RMS: tl.constexpr,
+    SPLIT_K: tl.constexpr,
 ):
     row = tl.program_id(0)
     if HAS_INV_RMS:
@@ -46,7 +84,7 @@ def _bi_hc_mixes_post_kernel(
             acc += v * v
         inv_rms = tl.rsqrt(tl.sum(acc, axis=0) / K + rms_eps)
 
-    # 2. Load hi + lo slices from mm_hilo[row, 0..2*M-1] and scale by inv_rms
+    # 2. Fixed-order split-K reduction + hi + lo sum, scaled by inv_rms
     MIX_HC: tl.constexpr = (2 + HC) * HC
     mm_base = mm_ptr + row * stride_mm
     s0 = tl.load(scale_ptr + 0).to(tl.float32)
@@ -55,13 +93,31 @@ def _bi_hc_mixes_post_kernel(
 
     j_idx = tl.arange(0, HC)
     # pre
-    m_pre = (tl.load(mm_base + j_idx) + tl.load(mm_base + MIX_HC + j_idx)) * inv_rms
+    if SPLIT_K == 1:
+        m_pre_hi = tl.load(mm_base + j_idx)
+        m_pre_lo = tl.load(mm_base + MIX_HC + j_idx)
+    else:
+        m_pre_hi = tl.zeros((HC, ), dtype=tl.float32)
+        m_pre_lo = tl.zeros((HC, ), dtype=tl.float32)
+        for s in tl.static_range(SPLIT_K):
+            m_pre_hi += tl.load(mm_base + s * stride_s + j_idx)
+            m_pre_lo += tl.load(mm_base + s * stride_s + MIX_HC + j_idx)
+    m_pre = (m_pre_hi + m_pre_lo) * inv_rms
     b_pre = tl.load(base_ptr + j_idx).to(tl.float32)
     pre_val = tl.sigmoid(m_pre * s0 + b_pre) + sink_eps
     tl.store(pre_ptr + row * HC + j_idx, pre_val)
 
     # post
-    m_post = (tl.load(mm_base + HC + j_idx) + tl.load(mm_base + MIX_HC + HC + j_idx)) * inv_rms
+    if SPLIT_K == 1:
+        m_post_hi = tl.load(mm_base + HC + j_idx)
+        m_post_lo = tl.load(mm_base + MIX_HC + HC + j_idx)
+    else:
+        m_post_hi = tl.zeros((HC, ), dtype=tl.float32)
+        m_post_lo = tl.zeros((HC, ), dtype=tl.float32)
+        for s in tl.static_range(SPLIT_K):
+            m_post_hi += tl.load(mm_base + s * stride_s + HC + j_idx)
+            m_post_lo += tl.load(mm_base + s * stride_s + MIX_HC + HC + j_idx)
+    m_post = (m_post_hi + m_post_lo) * inv_rms
     b_post = tl.load(base_ptr + HC + j_idx).to(tl.float32)
     post_val = 2.0 * tl.sigmoid(m_post * s1 + b_post)
     tl.store(post_ptr + row * HC + j_idx, post_val)
@@ -70,7 +126,16 @@ def _bi_hc_mixes_post_kernel(
     r_idx = tl.arange(0, HC)[:, None]
     c_idx = tl.arange(0, HC)[None, :]
     flat_c = 2 * HC + r_idx * HC + c_idx
-    m_comb = (tl.load(mm_base + flat_c) + tl.load(mm_base + MIX_HC + flat_c)) * inv_rms
+    if SPLIT_K == 1:
+        m_comb_hi = tl.load(mm_base + flat_c)
+        m_comb_lo = tl.load(mm_base + MIX_HC + flat_c)
+    else:
+        m_comb_hi = tl.zeros((HC, HC), dtype=tl.float32)
+        m_comb_lo = tl.zeros((HC, HC), dtype=tl.float32)
+        for s in tl.static_range(SPLIT_K):
+            m_comb_hi += tl.load(mm_base + s * stride_s + flat_c)
+            m_comb_lo += tl.load(mm_base + s * stride_s + MIX_HC + flat_c)
+    m_comb = (m_comb_hi + m_comb_lo) * inv_rms
     b_comb = tl.load(base_ptr + flat_c).to(tl.float32)
     comb = m_comb * s2 + b_comb
 
@@ -294,22 +359,44 @@ class TritonHCPrePostImpl(DefaultHCPrePostImpl):
             x_flat = x_flat.contiguous()
         t = x_flat.size(0)
         k_dim = x_flat.size(1)
-        mm = rg(x_flat, hilo)
         if self.hc_mult == 4 and out_dim == 24 and t > 0:
-            pre = mm.new_empty(bsz, seqlen, 4)
-            post = mm.new_empty(bsz, seqlen, 4)
-            comb = mm.new_empty(bsz, seqlen, 4, 4)
             has_inv = inv_rms is not None and inv_rms.is_cuda and inv_rms.numel() == t
+            pre = x_flat.new_empty((bsz, seqlen, 4), dtype=torch.float32)
+            post = x_flat.new_empty((bsz, seqlen, 4), dtype=torch.float32)
+            comb = x_flat.new_empty((bsz, seqlen, 4, 4), dtype=torch.float32)
+            if k_dim % (16 * 64) == 0 and hilo.is_contiguous():
+                part = x_flat.new_empty((16, t, 48), dtype=torch.float32)
+                grid = (triton.cdiv(t, 64), 1, 16)
+                _bi_hc_gemm_splitk_kernel[grid](
+                    x_flat, hilo, part, t,
+                    N=48, K=k_dim,
+                    stride_xm=x_flat.stride(0), stride_wn=hilo.stride(0),
+                    stride_os=part.stride(0), stride_om=part.stride(1),
+                    SPLIT_K=16, BLOCK_M=64, BLOCK_N=64, BLOCK_K=64,
+                    num_warps=4, num_stages=3,
+                )
+                inv_ptr = inv_rms.contiguous().view(-1) if has_inv else part
+                _bi_hc_mixes_post_kernel[(t, )](
+                    x_flat, part, inv_ptr, hc_scale, hc_base, pre, post, comb,
+                    x_flat.stride(0), part.stride(0), part.stride(1),
+                    K=k_dim, HC=4, SINKHORN_ITERS=self.sinkhorn_iters,
+                    rms_eps=rms_norm_eps, sink_eps=self.eps,
+                    BLOCK_K=2048, HAS_INV_RMS=has_inv, SPLIT_K=16,
+                    num_warps=1 if has_inv else 4,
+                )
+                return pre, post, comb
+            mm = rg(x_flat, hilo)
             inv_ptr = inv_rms.contiguous().view(-1) if has_inv else mm
             _bi_hc_mixes_post_kernel[(t, )](
                 x_flat, mm, inv_ptr, hc_scale, hc_base, pre, post, comb,
-                x_flat.stride(0), mm.stride(0),
+                x_flat.stride(0), 0, mm.stride(0),
                 K=k_dim, HC=4, SINKHORN_ITERS=self.sinkhorn_iters,
                 rms_eps=rms_norm_eps, sink_eps=self.eps,
-                BLOCK_K=2048, HAS_INV_RMS=has_inv,
+                BLOCK_K=2048, HAS_INV_RMS=has_inv, SPLIT_K=1,
                 num_warps=1 if has_inv else 4,
             )
             return pre, post, comb
+        mm = rg(x_flat, hilo)
         inv_r = inv_rms.view(-1, 1) if inv_rms is not None else _bi_row_inv_rms(x_flat, rms_norm_eps)
         mixes = (mm[:, :out_dim] + mm[:, out_dim:]) * inv_r
         return self.split_sinkhorn(mixes.view(bsz, seqlen, out_dim), hc_scale, hc_base)

@@ -20,6 +20,7 @@ from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.attention import V41AttentionBuildSpec, V41AttentionMetadata
 from lmdeploy.pytorch.backends.blockedf8_modules import V41GroupedWoABuildSpec
 from lmdeploy.pytorch.backends.compressor import V41CompressorBuildSpec
+from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
 from lmdeploy.pytorch.backends.dspark import DSparkOpsBuildSpec, default_dspark_ops
 from lmdeploy.pytorch.backends.hc_prepost import HCPrePostBuildSpec, HCPrePostImpl
 from lmdeploy.pytorch.backends.indexer import V41IndexerBuildSpec
@@ -580,7 +581,6 @@ class V41Compressor(nn.Module):
     def _ensure_router_gemm(self, device: torch.device | str | None) -> bool:
         """Lazily initialize the optional low-latency GEMV kernel for
         compressor scoring."""
-        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
         if self.compress_ratio != 2 or (self.enable_deterministic and not is_batch_invariant_policy_enabled()):
             return False
         if self.router_gemm is None:
@@ -593,7 +593,6 @@ class V41Compressor(nn.Module):
     def update_weights(self) -> None:
         """Cache BF16x2 splits of ratio-2 FP32 weights for Hopper/Blackwell
         BF16->FP32 GEMM."""
-        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
         allow_bi_rg = is_batch_invariant_policy_enabled()
         if (
             self.compress_ratio != 2
@@ -626,7 +625,6 @@ class V41Compressor(nn.Module):
         if self.compress_ratio == 1:
             return self.norm(self.wkv(x)).view(-1, self.head_dim)
 
-        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
         if (
             (not self.enable_deterministic or is_batch_invariant_policy_enabled())
             and self._wkv_hi is not None
@@ -1744,7 +1742,6 @@ class V41Gate(nn.Module):
 
     def _ensure_router_gemm(self, device: torch.device | str | None) -> bool:
         """Lazily attach a fast GEMV kernel for MoE router logits."""
-        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
         if self.enable_deterministic and not is_batch_invariant_policy_enabled():
             return False
         if self.router_gemm is None:
@@ -1759,7 +1756,6 @@ class V41Gate(nn.Module):
         ``RouterGemm`` directly)."""
         if not self.enable_deterministic and self.weight.device.type == 'cuda':
             self.router_impl.warmup(self.weight.device)
-        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
         allow_bi_rg = is_batch_invariant_policy_enabled()
         if (
             (self.enable_deterministic and not allow_bi_rg)
@@ -1810,7 +1806,6 @@ class V41Gate(nn.Module):
                 out_routed_experts=out_routed_experts, layer_id=layer_id, ids_dtype=ids_dtype)
             if fused_out is not None:
                 return fused_out
-        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
         if (
             (not self.enable_deterministic or is_batch_invariant_policy_enabled())
             and x.is_cuda
@@ -2114,7 +2109,6 @@ class V41Block(nn.Module):
         """Refresh split high/low hyper-connection projection tensors on
         CUDA."""
         self._hc_hilo_needs_refresh = not self.hc_attn_fn.is_cuda
-        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
         impl = self.hc_prepost.impl
         allow_bi_hilo = is_batch_invariant_policy_enabled() and hasattr(impl, 'bi_hc_mixes_bf16x2')
         if (not self.hc_attn_fn.is_cuda
@@ -2132,7 +2126,6 @@ class V41Block(nn.Module):
     def use_prefill_fusion(self, x, meta):
         """Use BF16x2 boundary fusion above the small-M cutoff (or for all M >=
         1 under BI)."""
-        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
         if is_batch_invariant_policy_enabled():
             return (x.is_cuda and x.dtype == torch.bfloat16 and self.hc_mult == 4
                     and x.size(-1) == 5120 and x.size(1) > 0
@@ -2185,7 +2178,6 @@ class V41Block(nn.Module):
                 hc_fn_hilo=hilo,
                 inv_rms=inv_rms,
             )
-        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
         if (is_batch_invariant_policy_enabled() and x.is_cuda and x.dtype == torch.bfloat16
                 and hasattr(self.hc_prepost.impl, 'bi_hc_mixes_bf16x2')):
             hilo = None

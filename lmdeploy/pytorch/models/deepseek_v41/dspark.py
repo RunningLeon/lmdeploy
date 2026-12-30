@@ -27,6 +27,7 @@ from torch import nn
 from torch.profiler import record_function
 
 from lmdeploy.pytorch.backends import get_backend
+from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
 from lmdeploy.pytorch.backends.dspark import DSparkOpsBuildSpec, default_dspark_ops
 from lmdeploy.pytorch.backends.rotary_embedding import RopeType
 from lmdeploy.pytorch.consts import (
@@ -301,7 +302,6 @@ class DSparkConfidenceHead(nn.Module):
             if markov_embed is None:
                 raise ValueError('DSparkConfidenceHead(with_markov=True) requires markov_embed.')
             feat = torch.cat([feat, markov_embed.float()], dim=-1)
-        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
         if is_batch_invariant_policy_enabled() and feat.is_cuda and feat.dtype == torch.float32:
             from lmdeploy.pytorch.kernels.cuda.fixed_fp32_linear import fixed_fp32_linear
             return fixed_fp32_linear(feat, self.proj.weight).squeeze(-1)
@@ -537,7 +537,6 @@ class DeepseekV41DSparkBlock(nn.Module):
 
     def update_weights(self) -> None:
         """Refresh shifted-mHC split weight views after draft weights load."""
-        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
         hc_impl = self.hc_prepost.impl
         if ((self.enable_deterministic and not is_batch_invariant_policy_enabled())
                 or self.hc_attn_fn.device.type != 'cuda'):
@@ -588,7 +587,6 @@ class DeepseekV41DSparkBlock(nn.Module):
             )
             if fused is not None:
                 return fused
-        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
         if (is_batch_invariant_policy_enabled() and fn_hi is not None and fn_lo is not None
                 and x.is_cuda and x.dtype == torch.bfloat16 and fn_hi.device == x.device
                 and hasattr(hc_impl, 'bi_hc_mixes_bf16x2')):
@@ -1296,7 +1294,6 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
             ops = default_dspark_ops()
         if device.type != 'cuda' or not ops.supports_triton_kernels or not self._are_weights_materialized():
             return
-        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
         if not eager_mode and (not self.enable_deterministic or is_batch_invariant_policy_enabled()):
             states = self._context_window_states(cache_engine)
             bufs = self._ensure_ctx_mat_bufs(device, self.dtype)
@@ -1404,7 +1401,6 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         ops = getattr(self, '_dspark_ops', None)
         if ops is None:
             ops = default_dspark_ops()
-        from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
         use_graph = (
             target_hidden.is_cuda
             and not eager_mode

@@ -13,6 +13,7 @@ from lmdeploy.pytorch.kernels.cuda.moe.route_single_group import (
 
 from ..default.moe_router import DefaultRouterNoauxTCImpl
 from ..moe_router import RouterGemmImpl
+from .batch_invariant import is_batch_invariant_policy_enabled
 
 
 @functools.cache
@@ -147,7 +148,6 @@ class TritonRouterNoauxTCImpl(DefaultRouterNoauxTCImpl):
                 layer_id: int = 0, ids_dtype: torch.dtype = torch.int64) -> tuple[torch.Tensor, torch.Tensor]:
         """Router forward."""
         if self.scoring_func == 'sqrtsoftplus' or bias_vl is not None:
-            from .batch_invariant import is_batch_invariant_policy_enabled
             if (self.scoring_func == 'sqrtsoftplus' and logits.is_cuda and logits.dim() == 2
                     and (not self.enable_deterministic or is_batch_invariant_policy_enabled())
                     and 1 <= logits.size(-1) <= v41_router.V41_ROUTER_MAX_EXPERTS

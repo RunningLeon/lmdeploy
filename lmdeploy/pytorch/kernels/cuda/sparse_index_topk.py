@@ -286,6 +286,12 @@ def sparse_index_topk(scores: torch.Tensor,
     else:
         kv_seqlens = kv_seqlens.contiguous()
 
+    if deterministic:
+        from .sparse_index_topk_cuda import try_sparse_index_topk_det_cuda
+        fast_out = try_sparse_index_topk_det_cuda(scores, kv_seqlens, k, fill)
+        if fast_out is not None:
+            return fast_out
+
     out = torch.empty((num_tokens, k), device=scores.device, dtype=torch.int32)
     # Long KPool rows determine the tail of a ragged decode graph. Bound
     # scratch space by the number of rows, regardless of the real lengths.
